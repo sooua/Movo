@@ -8,7 +8,8 @@ fn main() -> anyhow::Result<()> {
     println!("{} item(s):", items.len());
     for it in items {
         let flag = if it.is_sensitive { " [SENSITIVE]" } else { "" };
-        println!("  [{}]{} {} :: {}", it.kind, flag, it.id, it.preview_text);
+        let src = it.source_app.as_deref().unwrap_or("?");
+        println!("  [{}]{} <{}> {}", it.kind, flag, src, it.preview_text);
     }
     Ok(())
 }

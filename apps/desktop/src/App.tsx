@@ -106,6 +106,10 @@ export function App() {
 
   return (
     <div className="app" onKeyDown={onKeyDown}>
+      <header className="header">
+        <span className="brand">Movo</span>
+        <span className="count">{visible.length} items</span>
+      </header>
       <input
         ref={searchRef}
         className="search"
@@ -140,7 +144,7 @@ export function App() {
             </span>
             <span className="meta">{relTime(it.updated_at)}</span>
             <button
-              className="act"
+              className={it.is_favorite ? "act fav" : "act"}
               title="favorite"
               onClick={(e) => {
                 e.stopPropagation();
@@ -163,9 +167,9 @@ export function App() {
         ))}
       </ul>
       <footer className="hints">
-        <span>↑↓ move</span>
-        <span>Enter copy</span>
-        <span>⌘⌫ delete</span>
+        <span><kbd>↑↓</kbd> move</span>
+        <span><kbd>Enter</kbd> copy</span>
+        <span><kbd>⌘⌫</kbd> delete</span>
       </footer>
     </div>
   );

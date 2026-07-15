@@ -5,6 +5,7 @@
 mod content;
 mod platform;
 mod sensitive;
+mod source;
 
 use std::{
     sync::{
@@ -19,6 +20,7 @@ use anyhow::Result;
 
 pub use content::{ClipItem, ClipKind};
 pub use sensitive::{classify, Sensitivity};
+pub use source::{foreground_app, is_excluded_source};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -57,7 +59,7 @@ impl Watcher {
     /// momentarily locked); the next poll retries.
     pub fn spawn<F>(on_item: F) -> Self
     where
-        F: Fn(ClipItem) + Send + 'static,
+        F: Fn(ClipItem, Option<String>) + Send + 'static,
     {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
@@ -65,7 +67,7 @@ impl Watcher {
             // Capture whatever is already on the clipboard at launch (dedup
             // makes re-capturing across restarts harmless).
             if let Ok(Some(item)) = read_current() {
-                on_item(item);
+                on_item(item, source::foreground_app());
             }
             let mut last = platform::change_count();
             while !stop_thread.load(Ordering::Relaxed) {
@@ -75,8 +77,11 @@ impl Watcher {
                     continue;
                 }
                 last = now;
+                // Read the source app before the clipboard, while the copying
+                // app is still (usually) foreground.
+                let source = source::foreground_app();
                 if let Ok(Some(item)) = read_current() {
-                    on_item(item);
+                    on_item(item, source);
                 }
             }
         });

@@ -54,8 +54,16 @@ pub fn run() {
             app.manage(store.clone());
 
             let handle = app.handle().clone();
-            let watcher = Watcher::spawn(move |item| {
-                // Privacy gate: never store private keys; flag tokens/secrets.
+            let watcher = Watcher::spawn(move |item, source| {
+                // Privacy gate 1: drop anything from excluded apps (password
+                // managers) before it ever touches the store.
+                if let Some(app) = &source {
+                    if movo_clipboard::is_excluded_source(app) {
+                        eprintln!("[movo] skipped clipboard from excluded app: {app}");
+                        return;
+                    }
+                }
+                // Privacy gate 2: never store private keys; flag tokens/secrets.
                 let is_sensitive = match movo_clipboard::classify(&item) {
                     Sensitivity::Blocked(reason) => {
                         eprintln!("[movo] dropped sensitive clipboard content ({reason})");
@@ -64,7 +72,7 @@ pub fn run() {
                     Sensitivity::Sensitive(_) => true,
                     Sensitivity::Normal => false,
                 };
-                match store.insert(&item, None, is_sensitive) {
+                match store.insert(&item, source.as_deref(), is_sensitive) {
                     Ok(rec) => {
                         let _ = handle.emit("clip-added", rec);
                     }
