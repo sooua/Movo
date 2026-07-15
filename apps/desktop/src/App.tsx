@@ -1,6 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { Lang, loadLang, saveLang, t, Key } from "./i18n";
+import {
+  Settings as SettingsIcon,
+  Sun,
+  Moon,
+  Minus,
+  X,
+  Type,
+  Link2,
+  Image as ImageIcon,
+  Lock,
+  Star,
+  Trash2,
+  CornerDownLeft,
+} from "lucide-react";
 
 interface Item {
   id: string;
@@ -17,6 +32,7 @@ interface Item {
 }
 
 type Filter = "all" | "text" | "url" | "image" | "favorite";
+type Theme = "light" | "dark";
 
 interface Config {
   hotkey: string | null;
@@ -28,25 +44,25 @@ interface Config {
 interface DeviceRow {
   recipient: string;
   name: string;
+  endpoint_id: string;
   added_at: number;
 }
-
 interface SyncInfo {
   name: string;
   recipient: string;
   epoch: number;
 }
-
 interface PairingInfo {
   code: string;
   token: string;
 }
 
-const KIND_ICON: Record<Item["kind"], string> = {
-  text: "¶",
-  url: "↗",
-  image: "▦",
-};
+function KindIcon({ kind }: { kind: Item["kind"] }) {
+  const p = { size: 15, className: "kicon" };
+  if (kind === "url") return <Link2 {...p} />;
+  if (kind === "image") return <ImageIcon {...p} />;
+  return <Type {...p} />;
+}
 
 function relTime(ms: number): string {
   const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
@@ -54,6 +70,15 @@ function relTime(ms: number): string {
   if (s < 3600) return `${Math.floor(s / 60)}m`;
   if (s < 86400) return `${Math.floor(s / 3600)}h`;
   return `${Math.floor(s / 86400)}d`;
+}
+
+function loadTheme(): Theme {
+  const v = localStorage.getItem("movo-theme");
+  if (v === "light" || v === "dark") return v;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+function applyTheme(theme: Theme) {
+  document.documentElement.setAttribute("data-theme", theme);
 }
 
 export function App() {
@@ -64,19 +89,22 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
+  const [lang, setLang] = useState<Lang>(loadLang());
+  const [theme, setTheme] = useState<Theme>(loadTheme());
   const searchRef = useRef<HTMLInputElement>(null);
+  const tr = (k: Key) => t(lang, k);
 
-  // Backend FTS5 search. Debounced; also re-runs when `tick` bumps (new clip
-  // captured, or overlay re-summoned). Blank query returns the full list.
+  useEffect(() => applyTheme(theme), [theme]);
+
   useEffect(() => {
     let alive = true;
-    const t = setTimeout(async () => {
+    const timer = setTimeout(async () => {
       const rows = await invoke<Item[]>("search_items", { query, limit: 200 });
       if (alive) setItems(rows);
     }, 100);
     return () => {
       alive = false;
-      clearTimeout(t);
+      clearTimeout(timer);
     };
   }, [query, tick]);
 
@@ -94,7 +122,6 @@ export function App() {
     return () => uns.forEach((u) => u.then((f) => f()));
   }, []);
 
-  // Kind / favorite chips filter the FTS results client-side.
   const visible = useMemo(() => {
     return items.filter((it) => {
       if (filter === "favorite") return it.is_favorite;
@@ -112,13 +139,10 @@ export function App() {
     setTimeout(() => setNotice(null), 2000);
   }
 
-  // Selecting an item pastes it into the previously-focused app (text or image):
-  // copy → hide overlay → simulate paste. If the OS blocks input simulation it
-  // degrades to copy-only.
   async function activate(it: Item) {
     try {
       const pasted = await invoke<boolean>("paste_item", { id: it.id });
-      if (!pasted) flash("Copied — auto-paste unavailable, paste manually");
+      if (!pasted) flash("Copied — paste manually");
     } catch {
       flash("Could not paste item");
     }
@@ -132,8 +156,18 @@ export function App() {
     setTick((n) => n + 1);
   }
 
+  function toggleTheme() {
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    localStorage.setItem("movo-theme", next);
+  }
+  function changeLang(next: Lang) {
+    setLang(next);
+    saveLang(next);
+  }
+
   function onKeyDown(e: React.KeyboardEvent) {
-    if (showSettings) return; // settings panel handles its own keys
+    if (showSettings) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelected((s) => Math.min(visible.length - 1, s + 1));
@@ -147,7 +181,6 @@ export function App() {
       e.preventDefault();
       invoke("hide_overlay");
     } else if ((e.metaKey || e.ctrlKey) && e.key >= "1" && e.key <= "9") {
-      // Quick-select: ⌘/Ctrl + 1..9 pastes the Nth visible item.
       e.preventDefault();
       const it = visible[Number(e.key) - 1];
       if (it) activate(it);
@@ -158,102 +191,166 @@ export function App() {
   }
 
   const filters: Filter[] = ["all", "text", "url", "image", "favorite"];
+  const filterLabel: Record<Filter, Key> = {
+    all: "filter_all",
+    text: "filter_text",
+    url: "filter_url",
+    image: "filter_image",
+    favorite: "filter_favorite",
+  };
 
   return (
     <div className="app" onKeyDown={onKeyDown}>
-      <header className="header">
-        <span className="brand">Movo</span>
-        <span className="count">{visible.length} items</span>
-        <button
-          className="act gear"
-          title="settings"
-          onClick={() => setShowSettings((s) => !s)}
-        >
-          ⚙
-        </button>
+      <header className="titlebar" data-tauri-drag-region>
+        <span className="brand" data-tauri-drag-region>Movo</span>
+        <span className="count" data-tauri-drag-region>
+          {visible.length} {tr("items")}
+        </span>
+        <div className="win-controls">
+          <button className="tbtn" title={tr("theme")} onClick={toggleTheme}>
+            {theme === "dark" ? <Moon size={17} /> : <Sun size={17} />}
+          </button>
+          <button className="tbtn" title={tr("settings")} onClick={() => setShowSettings((s) => !s)}>
+            <SettingsIcon size={17} />
+          </button>
+          <button className="tbtn" title={tr("minimize")} onClick={() => invoke("minimize_window")}>
+            <Minus size={17} />
+          </button>
+          <button className="tbtn close" title={tr("close")} onClick={() => invoke("hide_overlay")}>
+            <X size={17} />
+          </button>
+        </div>
       </header>
-      {showSettings && (
+
+      {showSettings ? (
         <Settings
+          tr={tr}
+          lang={lang}
+          onLang={changeLang}
           onClose={() => setShowSettings(false)}
           flash={flash}
           refresh={() => setTick((n) => n + 1)}
         />
+      ) : (
+        <div className="body">
+          <div className="left">
+            <input
+              ref={searchRef}
+              className="search"
+              autoFocus
+              placeholder={tr("search")}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <div className="filters">
+              {filters.map((f) => (
+                <button
+                  key={f}
+                  className={filter === f ? "chip active" : "chip"}
+                  onClick={() => setFilter(f)}
+                >
+                  {tr(filterLabel[f])}
+                </button>
+              ))}
+            </div>
+            <ul className="list">
+              {visible.length === 0 && <li className="empty">{tr("empty")}</li>}
+              {visible.map((it, i) => (
+                <li
+                  key={it.id}
+                  className={i === selected ? "row selected" : "row"}
+                  onMouseEnter={() => setSelected(i)}
+                  onClick={() => setSelected(i)}
+                  onDoubleClick={() => activate(it)}
+                >
+                  <span className="idx">{i < 9 ? i + 1 : ""}</span>
+                  <span className="kind">
+                    {it.is_sensitive ? <Lock size={15} className="kicon" /> : <KindIcon kind={it.kind} />}
+                  </span>
+                  <span className="preview">
+                    {it.has_image ? tr("kind_image") : it.preview_text}
+                  </span>
+                  <span className="meta">{relTime(it.updated_at)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="right">
+            <Detail item={visible[selected]} tr={tr} onPaste={activate} onStar={star} onDelete={del} />
+          </div>
+        </div>
       )}
-      <input
-        ref={searchRef}
-        className="search"
-        autoFocus
-        placeholder="Search clipboard history…"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-      />
-      <div className="filters">
-        {filters.map((f) => (
-          <button
-            key={f}
-            className={filter === f ? "chip active" : "chip"}
-            onClick={() => setFilter(f)}
-          >
-            {f}
-          </button>
-        ))}
-      </div>
-      <ul className="list">
-        {visible.length === 0 && <li className="empty">No items</li>}
-        {visible.map((it, i) => (
-          <li
-            key={it.id}
-            className={i === selected ? "row selected" : "row"}
-            onMouseEnter={() => setSelected(i)}
-            onClick={() => activate(it)}
-          >
-            <span className="idx">{i < 9 ? i + 1 : ""}</span>
-            <span className="kind">{it.is_sensitive ? "🔒" : KIND_ICON[it.kind]}</span>
-            <span className="preview">
-              {it.has_image ? <ImagePreview id={it.id} /> : it.preview_text}
-            </span>
-            <span className="meta">{relTime(it.updated_at)}</span>
-            <button
-              className={it.is_favorite ? "act fav" : "act"}
-              title="favorite"
-              onClick={(e) => {
-                e.stopPropagation();
-                star(it.id);
-              }}
-            >
-              {it.is_favorite ? "★" : "☆"}
-            </button>
-            <button
-              className="act"
-              title="delete"
-              onClick={(e) => {
-                e.stopPropagation();
-                del(it.id);
-              }}
-            >
-              ✕
-            </button>
-          </li>
-        ))}
-      </ul>
-      <Detail item={visible[selected]} />
+
       {notice && <div className="notice">{notice}</div>}
-      <footer className="hints">
-        <span><kbd>↑↓</kbd> move</span>
-        <span><kbd>Enter</kbd> paste</span>
-        <span><kbd>⌘1-9</kbd> quick</span>
-        <span><kbd>Esc</kbd> close</span>
-        <span><kbd>⌘⌫</kbd> delete</span>
-      </footer>
+      {!showSettings && (
+        <footer className="hints">
+          <span><kbd>↑↓</kbd> {tr("hint_move")}</span>
+          <span><kbd>↵</kbd> {tr("hint_paste")}</span>
+          <span><kbd>⌘1-9</kbd> {tr("hint_quick")}</span>
+          <span><kbd>Esc</kbd> {tr("hint_close")}</span>
+        </footer>
+      )}
+    </div>
+  );
+}
+
+// Detail pane (right column): full content of the selected item + actions.
+function Detail({
+  item,
+  tr,
+  onPaste,
+  onStar,
+  onDelete,
+}: {
+  item: Item | undefined;
+  tr: (k: Key) => string;
+  onPaste: (it: Item) => void;
+  onStar: (id: string) => void;
+  onDelete: (id: string) => void;
+}) {
+  if (!item) return <div className="detail-empty">{tr("empty_detail")}</div>;
+  const kindKey: Key = item.kind === "url" ? "kind_url" : item.kind === "image" ? "kind_image" : "kind_text";
+  return (
+    <div className="detail">
+      <div className="detail-meta">
+        <span>{tr(kindKey)}</span>
+        {item.source_app && <span>· {item.source_app}</span>}
+        <span>· {relTime(item.updated_at)}</span>
+        {item.is_sensitive && <span>· 🔒 {tr("sensitive")}</span>}
+      </div>
+      <div className="detail-body">
+        {item.has_image ? (
+          <ImagePreview id={item.id} />
+        ) : (
+          item.plain_text || item.preview_text
+        )}
+      </div>
+      <div className="detail-actions">
+        <button className="chip active" onClick={() => onPaste(item)}>
+          <CornerDownLeft size={15} /> {tr("hint_paste")}
+        </button>
+        <button className="chip" onClick={() => onStar(item.id)}>
+          <Star size={15} fill={item.is_favorite ? "currentColor" : "none"} /> {tr("favorite")}
+        </button>
+        <button className="chip" onClick={() => onDelete(item.id)}>
+          <Trash2 size={15} /> {tr("delete")}
+        </button>
+      </div>
     </div>
   );
 }
 
 function Settings({
+  tr,
+  lang,
+  onLang,
   onClose,
   flash,
   refresh,
 }: {
+  tr: (k: Key) => string;
+  lang: Lang;
+  onLang: (l: Lang) => void;
   onClose: () => void;
   flash: (m: string) => void;
   refresh: () => void;
@@ -266,6 +363,7 @@ function Settings({
   const [retentionDays, setRetentionDays] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
   const [autostart, setAutostart] = useState(false);
+  const [cat, setCat] = useState<"general" | "history" | "devices">("general");
 
   useEffect(() => {
     invoke<Config>("get_config").then((c) => {
@@ -277,18 +375,6 @@ function Settings({
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
   }, []);
 
-  async function toggleAutostart() {
-    const next = !autostart;
-    try {
-      await invoke("set_autostart", { enabled: next });
-      setAutostart(next);
-    } catch {
-      flash("Could not change launch-at-login");
-    }
-  }
-
-  // Validate the accelerator on the Rust side so a typo is flagged before it
-  // silently falls back to auto-probe on restart. Blank = auto (valid).
   useEffect(() => {
     let alive = true;
     invoke<boolean>("validate_hotkey", { accel: hotkey }).then((ok) => {
@@ -299,10 +385,19 @@ function Settings({
     };
   }, [hotkey]);
 
-  // Blank / non-positive number field → null (unlimited).
   function toLimit(s: string): number | null {
     const n = parseInt(s, 10);
     return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  async function toggleAutostart() {
+    const next = !autostart;
+    try {
+      await invoke("set_autostart", { enabled: next });
+      setAutostart(next);
+    } catch {
+      flash("Could not change launch-at-login");
+    }
   }
 
   async function save() {
@@ -318,7 +413,7 @@ function Settings({
     };
     try {
       await invoke("set_config", { config });
-      flash("Saved — hotkey changes apply on restart");
+      flash("Saved");
       refresh();
       onClose();
     } catch {
@@ -326,8 +421,6 @@ function Settings({
     }
   }
 
-  // Two-click confirm (no blocking browser dialog): first click arms, second
-  // wipes. Keeps favorites.
   async function clearHistory() {
     if (!confirmClear) {
       setConfirmClear(true);
@@ -335,7 +428,7 @@ function Settings({
     }
     try {
       const n = await invoke<number>("clear_history", { keepFavorites: true });
-      flash(`Cleared ${n} items (favorites kept)`);
+      flash(`Cleared ${n}`);
       refresh();
     } catch {
       flash("Could not clear history");
@@ -351,89 +444,115 @@ function Settings({
 
   return (
     <div className="settings">
-      <label className="set-label">
-        Global hotkey (restart to apply)
-        {hotkey.trim() !== "" && (
-          <span className={hotkeyOk ? "set-ok" : "set-bad"}>
-            {hotkeyOk ? " ✓" : " ✗ invalid"}
-          </span>
-        )}
-      </label>
-      <input
-        className="search"
-        value={hotkey}
-        placeholder="CommandOrControl+Alt+H"
-        onChange={(e) => setHotkey(e.target.value)}
-      />
-      <button
-        className={autostart ? "chip active" : "chip"}
-        onClick={toggleAutostart}
-      >
-        {autostart ? "✓ Launch at login" : "Launch at login"}
-      </button>
-      <label className="set-label">Retention (blank = unlimited)</label>
-      <div className="excl-add">
-        <input
-          className="search"
-          type="number"
-          min="1"
-          value={maxItems}
-          placeholder="max items"
-          onChange={(e) => setMaxItems(e.target.value)}
-        />
-        <input
-          className="search"
-          type="number"
-          min="1"
-          value={retentionDays}
-          placeholder="keep days"
-          onChange={(e) => setRetentionDays(e.target.value)}
-        />
-      </div>
-      <button
-        className={confirmClear ? "chip active" : "chip"}
-        onClick={clearHistory}
-        onMouseLeave={() => setConfirmClear(false)}
-      >
-        {confirmClear ? "click again to confirm" : "Clear history (keep favorites)"}
-      </button>
-      <label className="set-label">Excluded apps — extra (built-in password managers always excluded)</label>
-      <ul className="excl">
-        {apps.length === 0 && <li className="empty">none</li>}
-        {apps.map((a) => (
-          <li key={a} className="row">
-            <span className="preview">{a}</span>
-            <button className="act" title="remove" onClick={() => setApps(apps.filter((x) => x !== a))}>
-              ✕
+      <div className="set-cols">
+        <nav className="set-nav">
+          {(["general", "history", "devices"] as const).map((c) => (
+            <button
+              key={c}
+              className={cat === c ? "nav-item active" : "nav-item"}
+              onClick={() => setCat(c)}
+            >
+              {tr(c === "general" ? "nav_general" : c === "history" ? "nav_history" : "nav_devices")}
             </button>
-          </li>
-        ))}
-      </ul>
-      <div className="excl-add">
-        <input
-          className="search"
-          value={newApp}
-          placeholder="app name substring, e.g. keychain"
-          onChange={(e) => setNewApp(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") addApp();
-          }}
-        />
-        <button className="chip" onClick={addApp}>add</button>
+          ))}
+        </nav>
+
+        <div className="set-pane">
+          {cat === "general" && (
+            <>
+              <label className="set-label">{tr("language")}</label>
+              <div className="filters">
+                <button className={lang === "en" ? "chip active" : "chip"} onClick={() => onLang("en")}>English</button>
+                <button className={lang === "zh" ? "chip active" : "chip"} onClick={() => onLang("zh")}>简体中文</button>
+              </div>
+              <label className="set-label">
+                {tr("hotkey_label")}
+                {hotkey.trim() !== "" && (
+                  <span className={hotkeyOk ? "set-ok" : "set-bad"}>
+                    {hotkeyOk ? " ✓" : ` ✗ ${tr("invalid")}`}
+                  </span>
+                )}
+              </label>
+              <input
+                className="search"
+                value={hotkey}
+                placeholder="CommandOrControl+Alt+H"
+                onChange={(e) => setHotkey(e.target.value)}
+              />
+              <button className={autostart ? "chip active" : "chip"} onClick={toggleAutostart}>
+                {autostart ? "✓ " : ""}{tr("launch_login")}
+              </button>
+            </>
+          )}
+
+          {cat === "history" && (
+            <>
+              <label className="set-label">{tr("retention_label")}</label>
+              <div className="excl-add">
+                <input
+                  className="search"
+                  type="number"
+                  min="1"
+                  value={maxItems}
+                  placeholder={tr("max_items")}
+                  onChange={(e) => setMaxItems(e.target.value)}
+                />
+                <input
+                  className="search"
+                  type="number"
+                  min="1"
+                  value={retentionDays}
+                  placeholder={tr("keep_days")}
+                  onChange={(e) => setRetentionDays(e.target.value)}
+                />
+              </div>
+              <button
+                className={confirmClear ? "chip active" : "chip"}
+                onClick={clearHistory}
+                onMouseLeave={() => setConfirmClear(false)}
+              >
+                {confirmClear ? tr("clear_confirm") : tr("clear_history")}
+              </button>
+              <label className="set-label">{tr("excluded_label")}</label>
+              <ul className="excl">
+                {apps.length === 0 && <li className="empty">{tr("none")}</li>}
+                {apps.map((a) => (
+                  <li key={a} className="row">
+                    <span className="preview">{a}</span>
+                    <button className="act" title={tr("remove")} onClick={() => setApps(apps.filter((x) => x !== a))}>
+                      <X size={14} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <div className="excl-add">
+                <input
+                  className="search"
+                  value={newApp}
+                  placeholder={tr("app_placeholder")}
+                  onChange={(e) => setNewApp(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") addApp();
+                  }}
+                />
+                <button className="chip" onClick={addApp}>{tr("add")}</button>
+              </div>
+            </>
+          )}
+
+          {cat === "devices" && <Devices tr={tr} flash={flash} />}
+        </div>
       </div>
-      <Devices flash={flash} />
+
       <div className="set-actions">
-        <button className="chip" onClick={onClose}>cancel</button>
-        <button className="chip active" onClick={save}>save</button>
+        <button className="chip" onClick={onClose}>{tr("cancel")}</button>
+        <button className="chip active" onClick={save}>{tr("save")}</button>
       </div>
     </div>
   );
 }
 
-// Device pairing + allowlist (phase 5). Host shows a code + token; guest pastes
-// them. Listed devices can be revoked (which rotates the group key on the Rust
-// side). Pairing itself needs both devices reachable on the LAN.
-function Devices({ flash }: { flash: (m: string) => void }) {
+function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => void }) {
   const [info, setInfo] = useState<SyncInfo | null>(null);
   const [devices, setDevices] = useState<DeviceRow[]>([]);
   const [pairing, setPairing] = useState<PairingInfo | null>(null);
@@ -473,16 +592,12 @@ function Devices({ flash }: { flash: (m: string) => void }) {
       setBusy(false);
     }
   }
-
   async function doJoin() {
-    if (!joinToken.trim() || !joinCode.trim()) {
-      flash("Enter both the token and the code");
-      return;
-    }
+    if (!joinToken.trim() || !joinCode.trim()) return;
     setBusy(true);
     try {
       await invoke("pairing_join", { token: joinToken.trim(), code: joinCode.trim() });
-      flash("Joined — group key received");
+      flash("Joined");
       setShowJoin(false);
       setJoinToken("");
       setJoinCode("");
@@ -493,11 +608,9 @@ function Devices({ flash }: { flash: (m: string) => void }) {
       setBusy(false);
     }
   }
-
   async function revoke(recipient: string) {
     try {
       await invoke("remove_device", { recipient });
-      flash("Device revoked — group key rotated");
       refresh();
     } catch (err) {
       flash(`Could not revoke: ${err}`);
@@ -507,79 +620,52 @@ function Devices({ flash }: { flash: (m: string) => void }) {
   return (
     <div className="devices">
       <label className="set-label">
-        Devices{info ? ` — this: ${info.name} (epoch ${info.epoch})` : ""}
+        {tr("devices")}{info ? ` — ${tr("this_device")}: ${info.name} (${tr("epoch")} ${info.epoch})` : ""}
       </label>
       <ul className="excl">
-        {devices.length === 0 && <li className="empty">no paired devices</li>}
+        {devices.length === 0 && <li className="empty">{tr("no_devices")}</li>}
         {devices.map((d) => (
           <li key={d.recipient} className="row">
             <span className="preview" title={d.recipient}>{d.name}</span>
-            <button className="act" title="revoke" onClick={() => revoke(d.recipient)}>✕</button>
+            <button className="act" title={tr("revoke")} onClick={() => revoke(d.recipient)}><X size={14} /></button>
           </li>
         ))}
       </ul>
-
       {pairing ? (
         <div className="pair-show">
-          <label className="set-label">Code (read to the other device)</label>
+          <label className="set-label">{tr("code_label")}</label>
           <div className="pair-code">{pairing.code}</div>
-          <label className="set-label">Token (paste on the other device)</label>
+          <label className="set-label">{tr("token_label")}</label>
           <textarea className="search pair-token" readOnly rows={3} value={pairing.token} />
-          <span className="set-label">Waiting for the other device to join…</span>
+          <span className="set-label">{tr("waiting_join")}</span>
         </div>
       ) : showJoin ? (
         <div className="pair-join">
-          <label className="set-label">Paste the token from the other device</label>
+          <label className="set-label">{tr("paste_token")}</label>
           <textarea
             className="search pair-token"
             rows={3}
             value={joinToken}
-            placeholder="pairing token"
+            placeholder={tr("token_label")}
             onChange={(e) => setJoinToken(e.target.value)}
           />
           <div className="excl-add">
             <input
               className="search"
               value={joinCode}
-              placeholder="6-digit code"
+              placeholder={tr("six_digit")}
               onChange={(e) => setJoinCode(e.target.value)}
             />
-            <button className="chip active" disabled={busy} onClick={doJoin}>join</button>
-            <button className="chip" onClick={() => setShowJoin(false)}>cancel</button>
+            <button className="chip active" disabled={busy} onClick={doJoin}>{tr("join")}</button>
+            <button className="chip" onClick={() => setShowJoin(false)}>{tr("cancel")}</button>
           </div>
         </div>
       ) : (
         <div className="excl-add">
-          <button className="chip" disabled={busy} onClick={startPairing}>
-            Add device (show code)
-          </button>
-          <button className="chip" disabled={busy} onClick={() => setShowJoin(true)}>
-            Enter code
-          </button>
+          <button className="chip" disabled={busy} onClick={startPairing}>{tr("add_device")}</button>
+          <button className="chip" disabled={busy} onClick={() => setShowJoin(true)}>{tr("enter_code")}</button>
         </div>
       )}
-    </div>
-  );
-}
-
-// Detail pane for the selected item: full text (or full image) plus metadata.
-function Detail({ item }: { item: Item | undefined }) {
-  if (!item) return null;
-  return (
-    <div className="detail">
-      <div className="detail-meta">
-        <span>{item.kind}</span>
-        {item.source_app && <span>· {item.source_app}</span>}
-        <span>· {relTime(item.updated_at)}</span>
-        {item.is_sensitive && <span>· 🔒 sensitive</span>}
-      </div>
-      <div className="detail-body">
-        {item.has_image ? (
-          <ImagePreview id={item.id} />
-        ) : (
-          item.plain_text || item.preview_text
-        )}
-      </div>
     </div>
   );
 }

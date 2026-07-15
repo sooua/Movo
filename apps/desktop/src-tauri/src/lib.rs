@@ -83,11 +83,19 @@ fn paste_item(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Re
     Ok(send_paste_keystroke())
 }
 
-/// Hide the overlay (Escape / dismiss from the frontend).
+/// Hide the window to the tray (Escape / close button / dismiss).
 #[tauri::command]
 fn hide_overlay(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
+    }
+}
+
+/// Minimize the window (custom titlebar button, since the frame is frameless).
+#[tauri::command]
+fn minimize_window(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.minimize();
     }
 }
 
@@ -400,6 +408,7 @@ pub fn run() {
             copy_item,
             paste_item,
             hide_overlay,
+            minimize_window,
             image_data,
             get_config,
             set_config,

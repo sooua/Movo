@@ -22,8 +22,9 @@
   --focus: #3898ec;
 }
 
+/* dark palette, shared by the OS auto-scheme and the explicit toggle */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #141413;
     --surface: #30302e;
     --surface-2: #30302e;
@@ -38,6 +39,21 @@
     --focus: #3898ec;
   }
 }
+:root[data-theme="dark"] {
+  --bg: #141413;
+  --surface: #30302e;
+  --surface-2: #30302e;
+  --fg: #faf9f5;
+  --fg-2: #b0aea5;
+  --fg-3: #87867f;
+  --border: #30302e;
+  --border-2: #3d3d3a;
+  --ring: #3d3d3a;
+  --accent: #d97757;
+  --sel: rgba(217, 119, 87, 0.14);
+  --focus: #3898ec;
+}
+/* :root[data-theme="light"] uses the :root defaults above — nothing to override */
 
 * {
   box-sizing: border-box;
@@ -50,7 +66,7 @@ body,
 }
 body {
   font-family: var(--sans);
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.5;
   background: var(--bg);
   color: var(--fg);
@@ -63,25 +79,84 @@ body {
   height: 100%;
 }
 
-/* header — serif wordmark, editorial */
-.header {
+/* custom frameless titlebar — draggable, taller, with window controls */
+.titlebar {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  padding: 12px 16px 8px;
+  align-items: center;
+  gap: 12px;
+  height: 52px;
+  padding: 0 10px 0 18px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-2);
+  user-select: none;
+  flex: none;
 }
 .brand {
   font-family: var(--serif);
   font-weight: 500;
-  font-size: 21px;
+  font-size: 24px;
   line-height: 1.1;
   color: var(--fg);
   letter-spacing: 0.2px;
 }
 .count {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--fg-3);
   letter-spacing: 0.12px;
+  flex: 1;
+}
+.win-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.tbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 7px;
+  border: none;
+  background: transparent;
+  color: var(--fg-2);
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.tbtn:hover {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+.tbtn.close:hover {
+  background: var(--accent);
+  color: var(--accent-ivory);
+}
+.lang-tag {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* master-detail body: list on the left, full detail on the right */
+.body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.left {
+  display: flex;
+  flex-direction: column;
+  width: 46%;
+  min-width: 240px;
+  border-right: 1px solid var(--border-2);
+  min-height: 0;
+}
+.right {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  min-height: 0;
 }
 
 /* search */
@@ -113,16 +188,18 @@ body {
   flex-wrap: wrap;
 }
 .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: 1px solid var(--border-2);
   background: transparent;
   color: var(--fg-2);
   border-radius: 999px;
-  padding: 3px 12px;
+  padding: 6px 14px;
   font-family: var(--sans);
-  font-size: 12px;
+  font-size: 13px;
   letter-spacing: 0.12px;
   cursor: pointer;
-  text-transform: capitalize;
   transition: box-shadow 0.12s, background 0.12s, color 0.12s;
 }
 .chip:hover {
@@ -142,14 +219,35 @@ body {
   padding: 0;
   list-style: none;
 }
+/* keep scroll, hide the scrollbar/track on the main view */
+.list,
+.detail-body {
+  scrollbar-width: none;
+}
+.list::-webkit-scrollbar,
+.detail-body::-webkit-scrollbar {
+  display: none;
+}
 .row {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 14px;
+  padding: 11px 14px;
   border-top: 1px solid var(--border);
   cursor: pointer;
   transition: background 0.1s;
+}
+.kicon {
+  display: block;
+  color: var(--fg-3);
+}
+.idx {
+  flex: 0 0 auto;
+  width: 15px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
 }
 .row:first-child {
   border-top: none;
@@ -243,11 +341,57 @@ body {
 }
 .settings {
   display: flex;
+  flex: 1;
+  min-height: 0;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px;
-  border-bottom: 1px solid var(--border-2);
+  gap: 10px;
+  padding: 14px 16px;
+}
+.set-cols {
+  display: flex;
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+}
+.set-nav {
+  flex: none;
+  width: 148px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-right: 1px solid var(--border-2);
+  padding-right: 12px;
+}
+.nav-item {
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--fg-2);
+  border-radius: 9px;
+  padding: 9px 12px;
+  font-family: var(--sans);
+  font-size: 14px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.nav-item:hover {
+  background: var(--surface-2);
+}
+.nav-item.active {
+  background: var(--sel);
+  color: var(--accent);
+  font-weight: 600;
+}
+.set-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
   overflow-y: auto;
+}
+.set-pane .search {
+  margin: 0;
 }
 .set-label {
   font-size: 11px;
@@ -280,40 +424,54 @@ body {
   gap: 6px;
   margin-top: 6px;
 }
-.idx {
-  flex: 0 0 auto;
-  width: 14px;
-  text-align: center;
-  font-size: 10px;
-  color: var(--fg-3);
-  font-variant-numeric: tabular-nums;
-}
-.detail {
-  border-top: 1px solid var(--border-2);
-  padding: 8px 10px;
+/* right-column detail pane — fills height, scrolls its own body */
+.detail,
+.detail-empty {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-height: 160px;
-  overflow: hidden;
+}
+.detail {
+  padding: 14px 16px;
+  gap: 10px;
+}
+.detail-empty {
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-3);
+  font-family: var(--serif);
+  font-style: italic;
+  font-size: 16px;
 }
 .detail-meta {
   display: flex;
-  gap: 4px;
+  gap: 5px;
   flex-wrap: wrap;
-  font-size: 10px;
+  font-size: 12px;
   color: var(--fg-3);
+  flex: none;
 }
 .detail-body {
-  font-size: 12px;
+  flex: 1;
+  min-height: 0;
+  font-size: 14px;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
   overflow-y: auto;
-  max-height: 130px;
 }
 .detail-body .thumb {
-  max-height: 120px;
+  max-height: none;
   max-width: 100%;
+  height: auto;
+}
+.detail-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
 }
 .devices {
   display: flex;
