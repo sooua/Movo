@@ -6,11 +6,19 @@ use std::sync::Arc;
 use base64::Engine;
 use movo_clipboard::{Sensitivity, Watcher};
 use movo_store::{Record, Store};
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-/// Copy an item's text back onto the system clipboard.
-// ponytail: text only. Image copy-back and OS-level auto-paste keystroke are
-// phase 3 (overlay + hotkey); add when that phase lands.
+/// Default global hotkey to summon the overlay. `CmdOrCtrl+Shift+Space` is
+/// low-conflict on both platforms (Ctrl/Cmd handled per-OS by the accelerator
+/// parser). A global shortcut pre-empts the focused app, so app-local bindings
+/// on the same chord don't clash. User-configurable hotkey comes with settings.
+const HOTKEY: &str = "CommandOrControl+Shift+Space";
+
+/// Copy an item's text back onto the system clipboard (no auto-paste — see
+/// [`paste_item`] for the copy-and-paste path).
+// ponytail: text only. Image copy-back is still unimplemented; add when an
+// image item needs to round-trip to the clipboard.
 #[tauri::command]
 fn copy_item(id: String, store: State<Arc<Store>>) -> Result<(), String> {
     let text = store
@@ -23,6 +31,43 @@ fn copy_item(id: String, store: State<Arc<Store>>) -> Result<(), String> {
 #[tauri::command]
 fn list_items(limit: Option<u32>, store: State<Arc<Store>>) -> Result<Vec<Record>, String> {
     store.list(limit.unwrap_or(200)).map_err(|e| e.to_string())
+}
+
+/// Full-text search over history (FTS5). Blank query returns the full list.
+#[tauri::command]
+fn search_items(
+    query: String,
+    limit: Option<u32>,
+    store: State<Arc<Store>>,
+) -> Result<Vec<Record>, String> {
+    store
+        .search(&query, limit.unwrap_or(200))
+        .map_err(|e| e.to_string())
+}
+
+/// Copy an item's text, hide the overlay, then simulate the paste keystroke
+/// into whatever app now has focus. Returns `true` if the keystroke was sent,
+/// `false` if input simulation was unavailable (content is still on the
+/// clipboard, so the user can paste manually).
+#[tauri::command]
+fn paste_item(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Result<bool, String> {
+    let text = store
+        .plain_text(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "item has no text payload".to_string())?;
+    movo_clipboard::write_text(&text).map_err(|e| e.to_string())?;
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    Ok(send_paste_keystroke())
+}
+
+/// Hide the overlay (Escape / dismiss from the frontend).
+#[tauri::command]
+fn hide_overlay(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
 }
 
 #[tauri::command]
@@ -45,9 +90,76 @@ fn image_data(id: String, store: State<Arc<Store>>) -> Result<Option<String>, St
     }))
 }
 
+/// Show + focus the overlay, or hide it if already visible (hotkey toggle).
+fn toggle_overlay(win: &WebviewWindow) {
+    if matches!(win.is_visible(), Ok(true)) {
+        let _ = win.hide();
+    } else {
+        let _ = win.show();
+        let _ = win.set_focus();
+        // Tell the frontend to refresh + focus its search box on each summon.
+        let _ = win.emit("overlay-shown", ());
+    }
+}
+
+/// Best-effort paste keystroke (Cmd+V on macOS, Ctrl+V elsewhere). Returns
+/// `false` if the input backend is unavailable so the caller can degrade to
+/// copy-only. The modifier is always released, even on partial failure.
+fn send_paste_keystroke() -> bool {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+    // ponytail: fixed 120ms lets the OS return focus to the prior app after
+    // hide(). Make configurable if paste lands in the wrong window on slower
+    // machines.
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    let mut enigo = match Enigo::new(&Settings::default()) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    #[cfg(target_os = "macos")]
+    let modifier = Key::Meta;
+    #[cfg(not(target_os = "macos"))]
+    let modifier = Key::Control;
+
+    let _ = enigo.key(modifier, Direction::Press);
+    let pasted = enigo.key(Key::Unicode('v'), Direction::Click).is_ok();
+    let _ = enigo.key(modifier, Direction::Release);
+    pasted
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
+            // Global hotkey → toggle overlay. Registered entirely on the Rust
+            // side, so no frontend capability grant is required.
+            let hotkey: Shortcut = HOTKEY.parse().expect("HOTKEY is a valid accelerator");
+            // A clash (hotkey already claimed by another app) must not abort
+            // startup — log and carry on so the rest of the app still runs.
+            if let Err(e) =
+                app.global_shortcut()
+                    .on_shortcut(hotkey, move |app, _shortcut, event| {
+                        if event.state == ShortcutState::Pressed {
+                            if let Some(win) = app.get_webview_window("main") {
+                                toggle_overlay(&win);
+                            }
+                        }
+                    })
+            {
+                eprintln!("[movo] failed to register hotkey {HOTKEY}: {e}");
+            }
+
+            // Dismiss the overlay when it loses focus (click-away to close).
+            if let Some(win) = app.get_webview_window("main") {
+                let hide_win = win.clone();
+                win.on_window_event(move |event| {
+                    if matches!(event, WindowEvent::Focused(false)) {
+                        let _ = hide_win.hide();
+                    }
+                });
+            }
+
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let store = Arc::new(Store::open(dir.join("history.db"))?);
@@ -85,9 +197,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_items,
+            search_items,
             delete_item,
             toggle_favorite,
             copy_item,
+            paste_item,
+            hide_overlay,
             image_data,
         ])
         .run(tauri::generate_context!())

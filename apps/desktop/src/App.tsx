@@ -37,53 +37,79 @@ export function App() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  async function refresh() {
-    setItems(await invoke<Item[]>("list_items", { limit: 200 }));
-  }
+  // Backend FTS5 search. Debounced; also re-runs when `tick` bumps (new clip
+  // captured, or overlay re-summoned). Blank query returns the full list.
+  useEffect(() => {
+    let alive = true;
+    const t = setTimeout(async () => {
+      const rows = await invoke<Item[]>("search_items", { query, limit: 200 });
+      if (alive) setItems(rows);
+    }, 100);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [query, tick]);
 
   useEffect(() => {
-    refresh();
-    const un = listen("clip-added", () => refresh());
-    return () => {
-      un.then((f) => f());
-    };
+    const uns = [
+      listen("clip-added", () => setTick((n) => n + 1)),
+      listen("overlay-shown", () => {
+        setQuery("");
+        setFilter("all");
+        setSelected(0);
+        setTick((n) => n + 1);
+        searchRef.current?.focus();
+      }),
+    ];
+    return () => uns.forEach((u) => u.then((f) => f()));
   }, []);
 
-  // ponytail: client-side filter over already-loaded rows. Real FTS5 search is
-  // phase 3; swap this for a backend search command then.
+  // Kind / favorite chips filter the FTS results client-side.
   const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
     return items.filter((it) => {
-      if (filter === "favorite" && !it.is_favorite) return false;
-      if (filter !== "all" && filter !== "favorite" && it.kind !== filter) return false;
-      if (!q) return true;
-      return (
-        it.preview_text.toLowerCase().includes(q) ||
-        (it.plain_text?.toLowerCase().includes(q) ?? false)
-      );
+      if (filter === "favorite") return it.is_favorite;
+      if (filter !== "all") return it.kind === filter;
+      return true;
     });
-  }, [items, query, filter]);
+  }, [items, filter]);
 
   useEffect(() => {
     if (selected >= visible.length) setSelected(Math.max(0, visible.length - 1));
   }, [visible.length, selected]);
 
-  async function copy(id: string) {
-    try {
-      await invoke("copy_item", { id });
-    } catch {
-      /* images have no text payload yet */
+  function flash(msg: string) {
+    setNotice(msg);
+    setTimeout(() => setNotice(null), 2000);
+  }
+
+  // Selecting an item pastes it into the previously-focused app. Text items go
+  // through paste_item (copy → hide overlay → simulate paste); if the OS blocks
+  // input simulation it degrades to copy-only. Image items copy back for now.
+  async function activate(it: Item) {
+    if (it.plain_text) {
+      try {
+        const pasted = await invoke<boolean>("paste_item", { id: it.id });
+        if (!pasted) flash("Copied — auto-paste unavailable, paste manually");
+      } catch {
+        flash("Could not paste item");
+      }
+    } else {
+      await invoke("copy_item", { id: it.id }).catch(() => {});
+      await invoke("hide_overlay");
     }
   }
   async function del(id: string) {
     await invoke("delete_item", { id });
-    refresh();
+    setTick((n) => n + 1);
   }
   async function star(id: string) {
     await invoke("toggle_favorite", { id });
-    refresh();
+    setTick((n) => n + 1);
   }
 
   function onKeyDown(e: React.KeyboardEvent) {
@@ -95,8 +121,11 @@ export function App() {
       setSelected((s) => Math.max(0, s - 1));
     } else if (e.key === "Enter") {
       const it = visible[selected];
-      if (it) copy(it.id);
-    } else if ((e.key === "Delete" || e.key === "Backspace") && e.metaKey) {
+      if (it) activate(it);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      invoke("hide_overlay");
+    } else if ((e.key === "Delete" || e.key === "Backspace") && (e.metaKey || e.ctrlKey)) {
       const it = visible[selected];
       if (it) del(it.id);
     }
@@ -136,7 +165,7 @@ export function App() {
             key={it.id}
             className={i === selected ? "row selected" : "row"}
             onMouseEnter={() => setSelected(i)}
-            onClick={() => copy(it.id)}
+            onClick={() => activate(it)}
           >
             <span className="kind">{it.is_sensitive ? "🔒" : KIND_ICON[it.kind]}</span>
             <span className="preview">
@@ -166,9 +195,11 @@ export function App() {
           </li>
         ))}
       </ul>
+      {notice && <div className="notice">{notice}</div>}
       <footer className="hints">
         <span><kbd>↑↓</kbd> move</span>
-        <span><kbd>Enter</kbd> copy</span>
+        <span><kbd>Enter</kbd> paste</span>
+        <span><kbd>Esc</kbd> close</span>
         <span><kbd>⌘⌫</kbd> delete</span>
       </footer>
     </div>

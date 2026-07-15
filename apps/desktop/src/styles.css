@@ -228,3 +228,13 @@ body {
   font-family: var(--mono);
   color: var(--fg-2);
 }
+.notice {
+  margin: 0 10px 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--sel);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 12px;
+  text-align: center;
+}

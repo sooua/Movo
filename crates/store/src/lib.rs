@@ -92,7 +92,35 @@ impl Store {
             "INSERT INTO clipboard_content (item_id, plain_text, image_png) VALUES (?1, ?2, ?3)",
             params![id, item.plain_text(), image],
         )?;
+        conn.execute(
+            "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
+            params![id, fts_body(item.preview(), item.plain_text())],
+        )?;
         fetch(&conn, &id)
+    }
+
+    /// Full-text search over preview + text payloads (FTS5). Falls back to
+    /// [`list`] when `query` has no searchable tokens. Favorites float, then
+    /// most-recent-first — same ordering as [`list`].
+    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Record>> {
+        let Some(match_query) = fts_query(query) else {
+            return self.list(limit);
+        };
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
+                    c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
+                    i.created_at, i.updated_at \
+             FROM clipboard_fts f \
+             JOIN clipboard_items i ON i.id = f.item_id \
+             JOIN clipboard_content c ON c.item_id = i.id \
+             WHERE f.body MATCH ?1 AND i.is_deleted = 0 \
+             ORDER BY i.is_favorite DESC, i.updated_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![match_query, limit], row_to_record)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Most-recent-first history, favorites floated to the top.
@@ -199,7 +227,50 @@ fn migrate(conn: &Connection) -> Result<()> {
         "ALTER TABLE clipboard_items ADD COLUMN is_sensitive INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // Full-text index (FTS5, bundled with rusqlite). Standalone table keyed by
+    // item_id; soft-deletes are filtered at query time via a JOIN, so rows are
+    // never removed here. Backfill runs once when the index is empty (covers
+    // dbs created before FTS5 existed).
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_fts
+            USING fts5(item_id UNINDEXED, body, tokenize = 'unicode61');",
+    )?;
+    let fts_count: i64 = conn.query_row("SELECT count(*) FROM clipboard_fts", [], |r| r.get(0))?;
+    if fts_count == 0 {
+        conn.execute(
+            "INSERT INTO clipboard_fts (item_id, body)
+             SELECT i.id, i.preview_text || ' ' || COALESCE(c.plain_text, '')
+             FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id",
+            [],
+        )?;
+    }
     Ok(())
+}
+
+/// Text indexed for one item: preview plus its text payload (if any).
+fn fts_body(preview: String, plain_text: Option<&str>) -> String {
+    match plain_text {
+        Some(t) => format!("{preview} {t}"),
+        None => preview,
+    }
+}
+
+/// Turn raw user input into a safe FTS5 MATCH expression: each token becomes a
+/// quoted prefix term (implicit AND). Returns `None` when nothing searchable
+/// remains, so callers fall back to a plain list. Quoting neutralises FTS5
+/// operator syntax so arbitrary input can't produce a query error.
+fn fts_query(input: &str) -> Option<String> {
+    let terms: Vec<String> = input
+        .split_whitespace()
+        .map(|tok| tok.replace('"', ""))
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
 }
 
 fn fetch(conn: &Connection, id: &str) -> Result<Record> {
@@ -289,5 +360,34 @@ mod tests {
             .unwrap();
         s.delete(&r.id).unwrap();
         assert!(s.list(100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_matches_prefix_and_hides_deleted() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("hello world").unwrap(), None, false)
+            .unwrap();
+        let gone = s
+            .insert(&ClipItem::from_text("goodbye planet").unwrap(), None, false)
+            .unwrap();
+        // Prefix match: "wor" finds "world".
+        let hits = s.search("wor", 100).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].preview_text, "hello world");
+        // Soft-deleted rows are filtered even though still in the FTS index.
+        s.delete(&gone.id).unwrap();
+        assert!(s.search("goodbye", 100).unwrap().is_empty());
+        // Blank / punctuation-only query falls back to the full list.
+        assert_eq!(s.search("   ", 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_tolerates_fts_operator_chars() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("a AND b OR c").unwrap(), None, false)
+            .unwrap();
+        // Raw FTS operators / quotes must not error out the query.
+        assert!(s.search("AND", 100).is_ok());
+        assert!(s.search("\"(NEAR", 100).is_ok());
     }
 }
