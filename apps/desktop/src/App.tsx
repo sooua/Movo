@@ -18,6 +18,11 @@ interface Item {
 
 type Filter = "all" | "text" | "url" | "image" | "favorite";
 
+interface Config {
+  hotkey: string | null;
+  excluded_apps: string[];
+}
+
 const KIND_ICON: Record<Item["kind"], string> = {
   text: "¶",
   url: "↗",
@@ -39,6 +44,7 @@ export function App() {
   const [selected, setSelected] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
+  const [showSettings, setShowSettings] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
   // Backend FTS5 search. Debounced; also re-runs when `tick` bumps (new clip
@@ -113,6 +119,7 @@ export function App() {
   }
 
   function onKeyDown(e: React.KeyboardEvent) {
+    if (showSettings) return; // settings panel handles its own keys
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelected((s) => Math.min(visible.length - 1, s + 1));
@@ -138,7 +145,15 @@ export function App() {
       <header className="header">
         <span className="brand">Movo</span>
         <span className="count">{visible.length} items</span>
+        <button
+          className="act gear"
+          title="settings"
+          onClick={() => setShowSettings((s) => !s)}
+        >
+          ⚙
+        </button>
       </header>
+      {showSettings && <Settings onClose={() => setShowSettings(false)} flash={flash} />}
       <input
         ref={searchRef}
         className="search"
@@ -202,6 +217,76 @@ export function App() {
         <span><kbd>Esc</kbd> close</span>
         <span><kbd>⌘⌫</kbd> delete</span>
       </footer>
+    </div>
+  );
+}
+
+function Settings({ onClose, flash }: { onClose: () => void; flash: (m: string) => void }) {
+  const [hotkey, setHotkey] = useState("");
+  const [apps, setApps] = useState<string[]>([]);
+  const [newApp, setNewApp] = useState("");
+
+  useEffect(() => {
+    invoke<Config>("get_config").then((c) => {
+      setHotkey(c.hotkey ?? "");
+      setApps(c.excluded_apps);
+    });
+  }, []);
+
+  async function save() {
+    const config: Config = { hotkey: hotkey.trim() || null, excluded_apps: apps };
+    try {
+      await invoke("set_config", { config });
+      flash("Saved — hotkey changes apply on restart");
+      onClose();
+    } catch {
+      flash("Could not save settings");
+    }
+  }
+
+  function addApp() {
+    const a = newApp.trim();
+    if (a && !apps.includes(a)) setApps([...apps, a]);
+    setNewApp("");
+  }
+
+  return (
+    <div className="settings">
+      <label className="set-label">Global hotkey (restart to apply)</label>
+      <input
+        className="search"
+        value={hotkey}
+        placeholder="CommandOrControl+Alt+H"
+        onChange={(e) => setHotkey(e.target.value)}
+      />
+      <label className="set-label">Excluded apps — extra (built-in password managers always excluded)</label>
+      <ul className="excl">
+        {apps.length === 0 && <li className="empty">none</li>}
+        {apps.map((a) => (
+          <li key={a} className="row">
+            <span className="preview">{a}</span>
+            <button className="act" title="remove" onClick={() => setApps(apps.filter((x) => x !== a))}>
+              ✕
+            </button>
+          </li>
+        ))}
+      </ul>
+      <div className="excl-add">
+        <input
+          className="search"
+          value={newApp}
+          placeholder="app name substring, e.g. keychain"
+          onChange={(e) => setNewApp(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") addApp();
+          }}
+        />
+        <button className="chip" onClick={addApp}>add</button>
+      </div>
+      <div className="set-actions">
+        <button className="chip" onClick={onClose}>cancel</button>
+        <button className="chip active" onClick={save}>save</button>
+      </div>
     </div>
   );
 }

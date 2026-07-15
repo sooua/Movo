@@ -238,3 +238,39 @@ body {
   font-size: 12px;
   text-align: center;
 }
+.gear {
+  margin-left: 8px;
+}
+.settings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-bottom: 1px solid var(--border-2);
+  overflow-y: auto;
+}
+.set-label {
+  font-size: 11px;
+  color: var(--fg-3);
+  margin-top: 4px;
+}
+.excl {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.excl-add {
+  display: flex;
+  gap: 6px;
+}
+.excl-add .search {
+  flex: 1;
+}
+.set-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}

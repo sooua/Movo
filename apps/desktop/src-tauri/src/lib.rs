@@ -1,9 +1,12 @@
 //! Tauri shell: wires the clipboard watcher to the store and exposes history
 //! commands to the React overlay.
 
+mod config;
+
 use std::sync::Arc;
 
 use base64::Engine;
+use config::{Config, Settings};
 use movo_clipboard::{Sensitivity, Watcher};
 use movo_store::{Record, Store};
 use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
@@ -97,6 +100,19 @@ fn image_data(id: String, store: State<Arc<Store>>) -> Result<Option<String>, St
     }))
 }
 
+/// Current user settings (hotkey + extra exclusions).
+#[tauri::command]
+fn get_config(settings: State<Arc<Settings>>) -> Config {
+    settings.get()
+}
+
+/// Persist user settings. A changed hotkey takes effect on next launch (the
+/// overlay is summonable via the current hotkey until then).
+#[tauri::command]
+fn set_config(config: Config, settings: State<Arc<Settings>>) -> Result<(), String> {
+    settings.set(config).map_err(|e| e.to_string())
+}
+
 /// Show + focus the overlay, or hide it if already visible (hotkey toggle).
 fn toggle_overlay(win: &WebviewWindow) {
     if matches!(win.is_visible(), Ok(true)) {
@@ -139,12 +155,23 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let settings = Arc::new(Settings::load(&dir));
+            app.manage(settings.clone());
+
             // Global hotkey → toggle overlay. Registered entirely on the Rust
-            // side, so no frontend capability grant is required. Try candidates
-            // in order and keep the first free one; a clash must not abort
-            // startup (other tools commonly hold common chords).
+            // side, so no frontend capability grant is required. Try the user's
+            // configured chord first (if any), then fall back to candidates,
+            // keeping the first that's free; a clash must not abort startup
+            // (other tools commonly hold common chords).
+            let configured = settings.get().hotkey;
+            let candidates = configured
+                .as_deref()
+                .into_iter()
+                .chain(HOTKEY_CANDIDATES.iter().copied());
             let mut active_hotkey = None;
-            for cand in HOTKEY_CANDIDATES {
+            for cand in candidates {
                 let Ok(shortcut) = cand.parse::<Shortcut>() else {
                     continue;
                 };
@@ -159,7 +186,7 @@ pub fn run() {
                     })
                     .is_ok();
                 if registered {
-                    active_hotkey = Some(*cand);
+                    active_hotkey = Some(cand.to_string());
                     break;
                 }
             }
@@ -181,17 +208,19 @@ pub fn run() {
                 });
             }
 
-            let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
             let store = Arc::new(Store::open(dir.join("history.db"))?);
             app.manage(store.clone());
 
             let handle = app.handle().clone();
+            let watch_settings = settings.clone();
             let watcher = Watcher::spawn(move |item, source| {
-                // Privacy gate 1: drop anything from excluded apps (password
-                // managers) before it ever touches the store.
+                // Privacy gate 1: drop anything from excluded apps — built-in
+                // password-manager defaults plus the user's configured list —
+                // before it ever touches the store.
                 if let Some(app) = &source {
-                    if movo_clipboard::is_excluded_source(app) {
+                    if movo_clipboard::is_excluded_source(app)
+                        || watch_settings.is_user_excluded(app)
+                    {
                         eprintln!("[movo] skipped clipboard from excluded app: {app}");
                         return;
                     }
@@ -225,6 +254,8 @@ pub fn run() {
             paste_item,
             hide_overlay,
             image_data,
+            get_config,
+            set_config,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Movo");
