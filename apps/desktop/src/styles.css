@@ -485,6 +485,10 @@ body {
   align-items: center;
   gap: 3px;
 }
+.chip-icon {
+  vertical-align: -2px;
+  margin-right: 3px;
+}
 .detail-body {
   flex: 1;
   min-height: 0;

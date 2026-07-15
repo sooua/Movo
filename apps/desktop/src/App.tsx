@@ -15,6 +15,7 @@ import {
   Star,
   Trash2,
   CornerDownLeft,
+  Check,
 } from "lucide-react";
 
 interface Item {
@@ -575,7 +576,8 @@ function Settings({
                 <button className="chip" onClick={() => applyHotkey("")}>{tr("hotkey_auto")}</button>
               </div>
               <button className={autostart ? "chip active" : "chip"} onClick={toggleAutostart}>
-                {autostart ? "✓ " : ""}{tr("launch_login")}
+                {autostart && <Check size={13} className="chip-icon" />}
+                {tr("launch_login")}
               </button>
             </>
           )}
