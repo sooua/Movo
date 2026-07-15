@@ -9,7 +9,11 @@ use base64::Engine;
 use config::{Config, Settings};
 use movo_clipboard::{Sensitivity, Watcher};
 use movo_store::{Record, Store};
-use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager, State, WebviewWindow, WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 /// Global hotkey candidates to summon the overlay, tried in order — the first
@@ -113,6 +117,22 @@ fn set_config(config: Config, settings: State<Arc<Settings>>) -> Result<(), Stri
     settings.set(config).map_err(|e| e.to_string())
 }
 
+/// Wipe history now. `keep_favorites` spares favorited items. Returns the count
+/// removed so the UI can confirm.
+#[tauri::command]
+fn clear_history(keep_favorites: bool, store: State<Arc<Store>>) -> Result<usize, String> {
+    store.clear(keep_favorites).map_err(|e| e.to_string())
+}
+
+/// True if `accel` is a parseable global-shortcut accelerator, so the settings
+/// panel can flag a typo before it silently falls back to auto-probe on restart.
+/// Blank is treated as valid (blank = auto-probe a free chord).
+#[tauri::command]
+fn validate_hotkey(accel: String) -> bool {
+    let a = accel.trim();
+    a.is_empty() || a.parse::<Shortcut>().is_ok()
+}
+
 /// Show + focus the overlay, or hide it if already visible (hotkey toggle).
 fn toggle_overlay(win: &WebviewWindow) {
     if matches!(win.is_visible(), Ok(true)) {
@@ -208,8 +228,52 @@ pub fn run() {
                 });
             }
 
+            // System tray: the only quit path (the window is a hidden overlay
+            // with no taskbar entry). Left-click toggles the overlay; the menu
+            // offers explicit Show / Quit.
+            let show = MenuItem::with_id(app, "show", "Show Movo", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let mut tray = TrayIconBuilder::new()
+                .tooltip("Movo")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            toggle_overlay(&win);
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+
             let store = Arc::new(Store::open(dir.join("history.db"))?);
             app.manage(store.clone());
+
+            // Enforce retention once at startup (catches items that aged out
+            // while the app was closed).
+            let boot_cfg = settings.get();
+            if let Err(e) = store.prune(boot_cfg.max_items, boot_cfg.retention_days) {
+                eprintln!("[movo] startup prune failed: {e}");
+            }
 
             let handle = app.handle().clone();
             let watch_settings = settings.clone();
@@ -237,6 +301,12 @@ pub fn run() {
                 match store.insert(&item, source.as_deref(), is_sensitive) {
                     Ok(rec) => {
                         let _ = handle.emit("clip-added", rec);
+                        // Enforce retention as history grows (cheap no-op when
+                        // under the limits).
+                        let cfg = watch_settings.get();
+                        if let Err(e) = store.prune(cfg.max_items, cfg.retention_days) {
+                            eprintln!("[movo] prune failed: {e}");
+                        }
                     }
                     Err(e) => eprintln!("[movo] insert failed: {e}"),
                 }
@@ -256,6 +326,8 @@ pub fn run() {
             image_data,
             get_config,
             set_config,
+            clear_history,
+            validate_hotkey,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Movo");

@@ -193,6 +193,81 @@ impl Store {
         )?;
         Ok(fav)
     }
+
+    /// Enforce the retention policy by hard-deleting rows (freeing disk, unlike
+    /// [`delete`]'s soft-delete). Favorites are always kept and never counted
+    /// against `max_items`. Returns the number of rows removed. Cheap to call
+    /// after every insert: no-ops when nothing exceeds the limits.
+    ///
+    /// Removed: all soft-deleted tombstones (the local MVP has no sync yet, so
+    /// nothing needs them); non-favorite items older than `retention_days`; and
+    /// non-favorite items beyond the newest `max_items`.
+    pub fn prune(&self, max_items: Option<u32>, retention_days: Option<u32>) -> Result<usize> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut ids = collect_ids(
+            &conn,
+            "SELECT id FROM clipboard_items WHERE is_deleted = 1",
+            params![],
+        )?;
+        if let Some(days) = retention_days {
+            let cutoff = now_ms() - (days as i64) * 86_400_000;
+            ids.extend(collect_ids(
+                &conn,
+                "SELECT id FROM clipboard_items \
+                 WHERE is_favorite = 0 AND is_deleted = 0 AND created_at < ?1",
+                params![cutoff],
+            )?);
+        }
+        if let Some(max) = max_items {
+            // LIMIT -1 = unbounded; OFFSET skips the newest `max` kept rows.
+            ids.extend(collect_ids(
+                &conn,
+                "SELECT id FROM clipboard_items \
+                 WHERE is_favorite = 0 AND is_deleted = 0 \
+                 ORDER BY updated_at DESC LIMIT -1 OFFSET ?1",
+                params![max],
+            )?);
+        }
+        hard_delete(&conn, &ids)
+    }
+
+    /// Wipe history. With `keep_favorites`, favorited rows survive; otherwise
+    /// everything goes. Returns the number of rows removed.
+    pub fn clear(&self, keep_favorites: bool) -> Result<usize> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql = if keep_favorites {
+            "SELECT id FROM clipboard_items WHERE is_favorite = 0"
+        } else {
+            "SELECT id FROM clipboard_items"
+        };
+        let ids = collect_ids(&conn, sql, params![])?;
+        hard_delete(&conn, &ids)
+    }
+}
+
+/// Collect the `id` column of a query into a Vec.
+fn collect_ids(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let ids = stmt
+        .query_map(params, |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+/// Hard-delete items by id (content cascades via FK; FTS has no FK so it is
+/// cleaned explicitly). Duplicate ids are harmless — a second delete no-ops.
+fn hard_delete(conn: &Connection, ids: &[String]) -> Result<usize> {
+    let mut removed = 0;
+    for id in ids {
+        let n = conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])?;
+        conn.execute("DELETE FROM clipboard_fts WHERE item_id = ?1", params![id])?;
+        removed += n;
+    }
+    Ok(removed)
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
@@ -379,6 +454,57 @@ mod tests {
         assert!(s.search("goodbye", 100).unwrap().is_empty());
         // Blank / punctuation-only query falls back to the full list.
         assert_eq!(s.search("   ", 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn prune_caps_count_but_keeps_favorites() {
+        let s = mem();
+        for i in 0..5 {
+            s.insert(&ClipItem::from_text(&format!("n{i}")).unwrap(), None, false)
+                .unwrap();
+        }
+        // Favorite the oldest so we can prove it survives the count cap.
+        let oldest = &s.list(100).unwrap()[4];
+        assert_eq!(oldest.preview_text, "n0");
+        s.toggle_favorite(&oldest.id).unwrap();
+
+        // Keep newest 2 non-favorites; the favorite is exempt → 3 rows remain.
+        let removed = s.prune(Some(2), None).unwrap();
+        assert_eq!(removed, 2);
+        let left = s.list(100).unwrap();
+        assert_eq!(left.len(), 3);
+        assert!(left.iter().any(|r| r.preview_text == "n0")); // favorite kept
+        assert!(left.iter().any(|r| r.preview_text == "n4")); // newest kept
+    }
+
+    #[test]
+    fn prune_reclaims_soft_deleted() {
+        let s = mem();
+        let r = s
+            .insert(&ClipItem::from_text("gone").unwrap(), None, false)
+            .unwrap();
+        s.delete(&r.id).unwrap();
+        assert_eq!(s.prune(None, None).unwrap(), 1);
+        // Row is truly gone: FTS no longer resurrects it on re-insert dedup.
+        let again = s
+            .insert(&ClipItem::from_text("gone").unwrap(), None, false)
+            .unwrap();
+        assert_ne!(again.id, r.id);
+    }
+
+    #[test]
+    fn clear_can_keep_favorites() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("plain").unwrap(), None, false)
+            .unwrap();
+        let fav = s
+            .insert(&ClipItem::from_text("keep").unwrap(), None, false)
+            .unwrap();
+        s.toggle_favorite(&fav.id).unwrap();
+        assert_eq!(s.clear(true).unwrap(), 1);
+        assert_eq!(s.list(100).unwrap().len(), 1);
+        assert_eq!(s.clear(false).unwrap(), 1);
+        assert!(s.list(100).unwrap().is_empty());
     }
 
     #[test]

@@ -18,6 +18,11 @@ pub struct Config {
     /// Extra source-app substrings to exclude, merged with the built-in
     /// password-manager defaults. Matched case-insensitively.
     pub excluded_apps: Vec<String>,
+    /// Retention: keep at most this many non-favorite items. `None` = unlimited.
+    pub max_items: Option<u32>,
+    /// Retention: drop non-favorite items older than this many days. `None` =
+    /// keep forever. Favorites are exempt from both limits.
+    pub retention_days: Option<u32>,
 }
 
 /// In-memory settings plus the file they persist to. Wrapped in a mutex so the
@@ -85,6 +90,7 @@ mod tests {
         s.set(Config {
             hotkey: Some("CommandOrControl+Alt+H".into()),
             excluded_apps: vec!["MySecretApp".into()],
+            ..Config::default()
         })
         .unwrap();
 

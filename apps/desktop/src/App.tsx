@@ -21,6 +21,8 @@ type Filter = "all" | "text" | "url" | "image" | "favorite";
 interface Config {
   hotkey: string | null;
   excluded_apps: string[];
+  max_items: number | null;
+  retention_days: number | null;
 }
 
 const KIND_ICON: Record<Item["kind"], string> = {
@@ -153,7 +155,13 @@ export function App() {
           ⚙
         </button>
       </header>
-      {showSettings && <Settings onClose={() => setShowSettings(false)} flash={flash} />}
+      {showSettings && (
+        <Settings
+          onClose={() => setShowSettings(false)}
+          flash={flash}
+          refresh={() => setTick((n) => n + 1)}
+        />
+      )}
       <input
         ref={searchRef}
         className="search"
@@ -221,27 +229,86 @@ export function App() {
   );
 }
 
-function Settings({ onClose, flash }: { onClose: () => void; flash: (m: string) => void }) {
+function Settings({
+  onClose,
+  flash,
+  refresh,
+}: {
+  onClose: () => void;
+  flash: (m: string) => void;
+  refresh: () => void;
+}) {
   const [hotkey, setHotkey] = useState("");
+  const [hotkeyOk, setHotkeyOk] = useState(true);
   const [apps, setApps] = useState<string[]>([]);
   const [newApp, setNewApp] = useState("");
+  const [maxItems, setMaxItems] = useState("");
+  const [retentionDays, setRetentionDays] = useState("");
+  const [confirmClear, setConfirmClear] = useState(false);
 
   useEffect(() => {
     invoke<Config>("get_config").then((c) => {
       setHotkey(c.hotkey ?? "");
       setApps(c.excluded_apps);
+      setMaxItems(c.max_items?.toString() ?? "");
+      setRetentionDays(c.retention_days?.toString() ?? "");
     });
   }, []);
 
+  // Validate the accelerator on the Rust side so a typo is flagged before it
+  // silently falls back to auto-probe on restart. Blank = auto (valid).
+  useEffect(() => {
+    let alive = true;
+    invoke<boolean>("validate_hotkey", { accel: hotkey }).then((ok) => {
+      if (alive) setHotkeyOk(ok);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [hotkey]);
+
+  // Blank / non-positive number field → null (unlimited).
+  function toLimit(s: string): number | null {
+    const n = parseInt(s, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
   async function save() {
-    const config: Config = { hotkey: hotkey.trim() || null, excluded_apps: apps };
+    if (!hotkeyOk) {
+      flash("Invalid hotkey — fix or clear it");
+      return;
+    }
+    const config: Config = {
+      hotkey: hotkey.trim() || null,
+      excluded_apps: apps,
+      max_items: toLimit(maxItems),
+      retention_days: toLimit(retentionDays),
+    };
     try {
       await invoke("set_config", { config });
       flash("Saved — hotkey changes apply on restart");
+      refresh();
       onClose();
     } catch {
       flash("Could not save settings");
     }
+  }
+
+  // Two-click confirm (no blocking browser dialog): first click arms, second
+  // wipes. Keeps favorites.
+  async function clearHistory() {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    try {
+      const n = await invoke<number>("clear_history", { keepFavorites: true });
+      flash(`Cleared ${n} items (favorites kept)`);
+      refresh();
+    } catch {
+      flash("Could not clear history");
+    }
+    setConfirmClear(false);
   }
 
   function addApp() {
@@ -252,13 +319,46 @@ function Settings({ onClose, flash }: { onClose: () => void; flash: (m: string) 
 
   return (
     <div className="settings">
-      <label className="set-label">Global hotkey (restart to apply)</label>
+      <label className="set-label">
+        Global hotkey (restart to apply)
+        {hotkey.trim() !== "" && (
+          <span className={hotkeyOk ? "set-ok" : "set-bad"}>
+            {hotkeyOk ? " ✓" : " ✗ invalid"}
+          </span>
+        )}
+      </label>
       <input
         className="search"
         value={hotkey}
         placeholder="CommandOrControl+Alt+H"
         onChange={(e) => setHotkey(e.target.value)}
       />
+      <label className="set-label">Retention (blank = unlimited)</label>
+      <div className="excl-add">
+        <input
+          className="search"
+          type="number"
+          min="1"
+          value={maxItems}
+          placeholder="max items"
+          onChange={(e) => setMaxItems(e.target.value)}
+        />
+        <input
+          className="search"
+          type="number"
+          min="1"
+          value={retentionDays}
+          placeholder="keep days"
+          onChange={(e) => setRetentionDays(e.target.value)}
+        />
+      </div>
+      <button
+        className={confirmClear ? "chip active" : "chip"}
+        onClick={clearHistory}
+        onMouseLeave={() => setConfirmClear(false)}
+      >
+        {confirmClear ? "click again to confirm" : "Clear history (keep favorites)"}
+      </button>
       <label className="set-label">Excluded apps — extra (built-in password managers always excluded)</label>
       <ul className="excl">
         {apps.length === 0 && <li className="empty">none</li>}
