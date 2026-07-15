@@ -249,11 +249,14 @@ pub fn run() {
                 ),
             }
 
-            // Dismiss the overlay when it loses focus (click-away to close).
+            // Closing the window hides it to the tray instead of quitting — the
+            // tray "Quit" is the only real exit (the app keeps watching the
+            // clipboard in the background).
             if let Some(win) = app.get_webview_window("main") {
                 let hide_win = win.clone();
                 win.on_window_event(move |event| {
-                    if matches!(event, WindowEvent::Focused(false)) {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
                         let _ = hide_win.hide();
                     }
                 });
