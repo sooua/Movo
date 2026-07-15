@@ -280,6 +280,41 @@ body {
   gap: 6px;
   margin-top: 6px;
 }
+.idx {
+  flex: 0 0 auto;
+  width: 14px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.detail {
+  border-top: 1px solid var(--border-2);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow: hidden;
+}
+.detail-meta {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 10px;
+  color: var(--fg-3);
+}
+.detail-body {
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-y: auto;
+  max-height: 130px;
+}
+.detail-body .thumb {
+  max-height: 120px;
+  max-width: 100%;
+}
 .devices {
   display: flex;
   flex-direction: column;

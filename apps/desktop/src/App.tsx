@@ -207,6 +207,7 @@ export function App() {
             onMouseEnter={() => setSelected(i)}
             onClick={() => activate(it)}
           >
+            <span className="idx">{i < 9 ? i + 1 : ""}</span>
             <span className="kind">{it.is_sensitive ? "🔒" : KIND_ICON[it.kind]}</span>
             <span className="preview">
               {it.has_image ? <ImagePreview id={it.id} /> : it.preview_text}
@@ -235,6 +236,7 @@ export function App() {
           </li>
         ))}
       </ul>
+      <Detail item={visible[selected]} />
       {notice && <div className="notice">{notice}</div>}
       <footer className="hints">
         <span><kbd>↑↓</kbd> move</span>
@@ -556,6 +558,28 @@ function Devices({ flash }: { flash: (m: string) => void }) {
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+// Detail pane for the selected item: full text (or full image) plus metadata.
+function Detail({ item }: { item: Item | undefined }) {
+  if (!item) return null;
+  return (
+    <div className="detail">
+      <div className="detail-meta">
+        <span>{item.kind}</span>
+        {item.source_app && <span>· {item.source_app}</span>}
+        <span>· {relTime(item.updated_at)}</span>
+        {item.is_sensitive && <span>· 🔒 sensitive</span>}
+      </div>
+      <div className="detail-body">
+        {item.has_image ? (
+          <ImagePreview id={item.id} />
+        ) : (
+          item.plain_text || item.preview_text
+        )}
+      </div>
     </div>
   );
 }
