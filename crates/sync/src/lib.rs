@@ -16,7 +16,9 @@
 //! Scope (step 3): the [`sync_with`](SyncNode::sync_with) / [`serve`](SyncNode::serve)
 //! primitives only. mDNS discovery + a periodic auto-dial loop land in step 5.
 
+pub mod keys;
 pub mod pairing;
+pub use keys::KeyState;
 pub use pairing::{join, HostGrant, JoinerHello, PairingHost, PeerInfo};
 
 use std::{
@@ -26,15 +28,15 @@ use std::{
 
 use anyhow::Result;
 use iroh::{
-    endpoint::{presets, Incoming, RelayMode},
+    endpoint::{presets, Incoming, RecvStream, RelayMode, SendStream},
     Endpoint, EndpointAddr, EndpointId, SecretKey,
 };
-use movo_crypto::GroupKey;
 use movo_store::{Store, SyncRow};
+use serde::{Deserialize, Serialize};
 
 /// ALPN handshake tag: pins this wire protocol version. Also doubles as the AEAD
 /// associated data, binding every sealed row to this protocol label.
-const ALPN: &[u8] = b"movo/sync/1";
+const ALPN: &[u8] = b"movo/sync/2";
 
 /// Cap on a single sync payload we'll read into memory. Generous — a batch can
 /// carry many image rows — but bounded so a hostile/buggy peer can't OOM us.
@@ -47,9 +49,10 @@ const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
 pub struct SyncNode {
     endpoint: Endpoint,
     store: Arc<Store>,
-    /// Shared with the owning app: pairing (adopt) and revocation (rotate) swap
-    /// the key here and the running node picks it up on the next exchange.
-    group_key: Arc<Mutex<GroupKey>>,
+    /// Shared with the owning app: pairing (set) and revocation (rotate) update
+    /// the key/epoch here and the running node picks them up on the next
+    /// exchange, which also distributes a newer key to lagging peers.
+    keys: Arc<KeyState>,
     /// Per-peer watermark cache: the highest HLC we have merged *from* that peer.
     /// Backed by `sync_meta` (`cursor:<peer>`) so it survives restarts. Used as
     /// the `changes_since` cursor for what we push *to* it — safe because all
@@ -64,11 +67,7 @@ impl SyncNode {
     /// Bind an iroh endpoint on `sk`, enable LAN mDNS discovery, and start the
     /// background accept loop. `store` and `group_key` are shared with every peer
     /// exchange; the key is behind a mutex so the app can rotate it live.
-    pub async fn spawn(
-        sk: SecretKey,
-        store: Arc<Store>,
-        group_key: Arc<Mutex<GroupKey>>,
-    ) -> Result<Self> {
+    pub async fn spawn(sk: SecretKey, store: Arc<Store>, keys: Arc<KeyState>) -> Result<Self> {
         // RelayMode::Disabled: LAN-only, no third-party relay (phase-5 decision).
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(sk)
@@ -89,7 +88,7 @@ impl SyncNode {
         let node = SyncNode {
             endpoint,
             store,
-            group_key,
+            keys,
             recv_cursor: Arc::new(Mutex::new(HashMap::new())),
         };
         let bg = node.clone();
@@ -106,9 +105,9 @@ impl SyncNode {
     pub async fn spawn_from_bytes(
         sk: [u8; 32],
         store: Arc<Store>,
-        group_key: Arc<Mutex<GroupKey>>,
+        keys: Arc<KeyState>,
     ) -> Result<Self> {
-        Self::spawn(SecretKey::from_bytes(&sk), store, group_key).await
+        Self::spawn(SecretKey::from_bytes(&sk), store, keys).await
     }
 
     /// This node's dialable address (includes discovered direct/relay paths).
@@ -132,10 +131,6 @@ impl SyncNode {
         self.sync_with(EndpointAddr::new(id)).await
     }
 
-    fn group_key(&self) -> GroupKey {
-        self.group_key.lock().expect("group_key poisoned").clone()
-    }
-
     /// Accept loop: one spawned handler per incoming connection. Normally driven
     /// by [`spawn`](Self::spawn) in the background; call directly only if you
     /// built the node some other way (don't run two — they'd race `accept`).
@@ -153,52 +148,98 @@ impl SyncNode {
         Ok(())
     }
 
-    /// Dial `peer` and run one full exchange (push local changes, pull theirs).
+    /// Dial `peer` and run one full exchange: converge the group key (distribute
+    /// a newer one either way), then push local changes and pull theirs.
     pub async fn sync_with(&self, peer: EndpointAddr) -> Result<()> {
         let peer_id = peer.id;
         let conn = self.endpoint.connect(peer, ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
 
-        // Push: everything past our watermark for this peer. Snapshot the cursor
-        // now — nothing has merged yet this round.
-        let cursor = self.cursor_for(&peer_id);
-        send.write_all(&self.encode_changes(cursor.as_deref())?)
-            .await?;
-        send.finish()?;
+        // --- key convergence (dialer) ---
+        let my_epoch = self.keys.epoch();
+        write_frame(&mut send, &my_epoch.to_be_bytes()).await?;
+        let offer: KeyOffer = bincode::deserialize(&read_frame(&mut recv).await?)?;
+        self.maybe_adopt(offer.epoch, offer.wrapped.as_deref());
+        // If we're ahead, hand the peer our key (wrapped to it).
+        let ours = if my_epoch > offer.epoch {
+            self.keys.wrap_to_peer(&peer_id.to_string()).unwrap_or(None)
+        } else {
+            None
+        };
+        write_frame(&mut send, &bincode::serialize(&ours)?).await?;
 
-        // Pull: their reply, merged; advance our watermark to the newest we saw.
-        let reply = recv.read_to_end(MAX_PAYLOAD).await?;
+        // --- row sync (converged key) ---
+        let cursor = self.cursor_for(&peer_id);
+        write_frame(&mut send, &self.encode_changes(cursor.as_deref())?).await?;
+        let reply = read_frame(&mut recv).await?;
         let newest = self.merge_payload(&reply)?;
         self.advance_cursor(peer_id, newest);
+
+        send.finish()?;
+        let _ = send.stopped().await;
         Ok(())
     }
 
-    /// Listener side of one exchange.
+    /// Listener side of one exchange (mirrors [`sync_with`]).
     async fn handle(&self, incoming: Incoming) -> Result<()> {
         let conn = incoming.await?;
         let peer_id = conn.remote_id();
         let (mut send, mut recv) = conn.accept_bi().await?;
 
-        let request = recv.read_to_end(MAX_PAYLOAD).await?;
-        // Compute the reply from the watermark we held *before* merging their
-        // push, so we don't bounce their own rows straight back at them.
+        // --- key convergence (listener) ---
+        let dialer_epoch = read_u64(&read_frame(&mut recv).await?)?;
+        let my_epoch = self.keys.epoch();
+        let wrapped = if my_epoch > dialer_epoch {
+            self.keys.wrap_to_peer(&peer_id.to_string()).unwrap_or(None)
+        } else {
+            None
+        };
+        write_frame(
+            &mut send,
+            &bincode::serialize(&KeyOffer {
+                epoch: my_epoch,
+                wrapped,
+            })?,
+        )
+        .await?;
+        let dialer_wrapped: Option<Vec<u8>> = bincode::deserialize(&read_frame(&mut recv).await?)?;
+        self.maybe_adopt(dialer_epoch, dialer_wrapped.as_deref());
+
+        // --- row sync. Compute the reply from the watermark held *before*
+        // merging their push, so we don't bounce their own rows back. ---
+        let request = read_frame(&mut recv).await?;
         let cursor = self.cursor_for(&peer_id);
         let reply = self.encode_changes(cursor.as_deref())?;
-
         let newest = self.merge_payload(&request)?;
         self.advance_cursor(peer_id, newest);
 
-        send.write_all(&reply).await?;
+        write_frame(&mut send, &reply).await?;
         send.finish()?;
         // Keep the stream alive until the peer has drained the reply.
         let _ = send.stopped().await;
         Ok(())
     }
 
+    /// Adopt a peer's group key if its epoch is newer than ours and it unwraps.
+    fn maybe_adopt(&self, epoch: u64, wrapped: Option<&[u8]>) {
+        if epoch <= self.keys.epoch() {
+            return;
+        }
+        let Some(w) = wrapped else { return };
+        match self.keys.unwrap(w) {
+            Ok(key) => {
+                if let Err(e) = self.keys.adopt(key, epoch) {
+                    eprintln!("movo-sync: adopt rotated key failed: {e:#}");
+                }
+            }
+            Err(e) => eprintln!("movo-sync: could not unwrap peer's rotated key: {e:#}"),
+        }
+    }
+
     /// `bincode(Vec<sealed row>)` for every local row with `hlc > cursor`.
     fn encode_changes(&self, cursor: Option<&str>) -> Result<Vec<u8>> {
         let rows = self.store.changes_since(cursor)?;
-        let key = self.group_key();
+        let key = self.keys.current_key();
         let sealed = rows
             .iter()
             .map(|row| {
@@ -213,7 +254,7 @@ impl SyncNode {
     /// (for the peer watermark). A single unreadable row is skipped, not fatal.
     fn merge_payload(&self, buf: &[u8]) -> Result<Option<String>> {
         let sealed: Vec<Vec<u8>> = bincode::deserialize(buf)?;
-        let key = self.group_key();
+        let key = self.keys.current_key();
         let mut newest: Option<String> = None;
         for item in sealed {
             let row = match key
@@ -284,6 +325,40 @@ pub fn endpoint_id_of(sk_bytes: &[u8; 32]) -> String {
     SecretKey::from_bytes(sk_bytes).public().to_string()
 }
 
+/// A peer's key-convergence offer: its current epoch and, when it is ahead, the
+/// group key wrapped to us (age envelope only we can open).
+#[derive(Serialize, Deserialize)]
+struct KeyOffer {
+    epoch: u64,
+    wrapped: Option<Vec<u8>>,
+}
+
+/// Length-prefixed (u32 BE) frame write over a QUIC stream.
+async fn write_frame(send: &mut SendStream, data: &[u8]) -> Result<()> {
+    send.write_all(&(data.len() as u32).to_be_bytes()).await?;
+    send.write_all(data).await?;
+    Ok(())
+}
+
+async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_PAYLOAD {
+        return Err(anyhow::anyhow!("sync frame too large: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+fn read_u64(bytes: &[u8]) -> Result<u64> {
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected 8-byte epoch frame"))?;
+    Ok(u64::from_be_bytes(arr))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -291,7 +366,9 @@ mod tests {
         time::Duration,
     };
 
+    use base64::Engine;
     use movo_clipboard::ClipItem;
+    use movo_crypto::GroupKey;
 
     use super::*;
 
@@ -301,16 +378,22 @@ mod tests {
         SecretKey::from_bytes(&bytes)
     }
 
-    async fn node(gk: &GroupKey) -> (SyncNode, Arc<Store>) {
+    /// A node whose `KeyState` starts at epoch 0 with the given founding key
+    /// (seeded into the store before load so both peers can share it).
+    async fn node(gk: &GroupKey) -> (SyncNode, Arc<Store>, Arc<KeyState>) {
         let store = Arc::new(Store::open(":memory:").unwrap());
-        let node = SyncNode::spawn(
-            new_sk(),
-            store.clone(),
-            Arc::new(Mutex::new(gk.clone())),
-        )
-        .await
-        .unwrap();
-        (node, store)
+        store
+            .meta_set(
+                "group_key",
+                &base64::engine::general_purpose::STANDARD.encode(gk.as_bytes()),
+            )
+            .unwrap();
+        store.meta_set("epoch", "0").unwrap();
+        let keys = KeyState::load(store.clone()).unwrap();
+        let node = SyncNode::spawn(new_sk(), store.clone(), keys.clone())
+            .await
+            .unwrap();
+        (node, store, keys)
     }
 
     /// Direct loopback address for the node — avoids mDNS (flaky in CI). Uses the
@@ -347,8 +430,8 @@ mod tests {
     #[tokio::test]
     async fn insert_favorite_and_tombstone_converge() {
         let gk = GroupKey::generate();
-        let (a, a_store) = node(&gk).await;
-        let (b, b_store) = node(&gk).await;
+        let (a, a_store, _ka) = node(&gk).await;
+        let (b, b_store, _kb) = node(&gk).await;
 
         // A inserts → dial B → row appears on B.
         let rec = a_store.insert(&text("hello from A"), None, false).unwrap();
@@ -372,8 +455,8 @@ mod tests {
     #[tokio::test]
     async fn lww_higher_hlc_wins() {
         let gk = GroupKey::generate();
-        let (a, a_store) = node(&gk).await;
-        let (b, b_store) = node(&gk).await;
+        let (a, a_store, _ka) = node(&gk).await;
+        let (b, b_store, _kb) = node(&gk).await;
 
         let rec = a_store.insert(&text("shared"), None, false).unwrap();
         sync(&a, &b).await; // both hold the row
@@ -400,8 +483,8 @@ mod tests {
     #[tokio::test]
     async fn recv_cursor_persists_to_store() {
         let gk = GroupKey::generate();
-        let (a, a_store) = node(&gk).await;
-        let (b, b_store) = node(&gk).await;
+        let (a, a_store, _ka) = node(&gk).await;
+        let (b, b_store, _kb) = node(&gk).await;
 
         b_store.insert(&text("from b"), None, false).unwrap();
         sync(&a, &b).await; // a pulls b's row → advances + persists cursor for b
@@ -415,11 +498,41 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_group_key_rejects_rows() {
-        let (a, a_store) = node(&GroupKey::generate()).await;
-        let (b, b_store) = node(&GroupKey::generate()).await; // different key
+        let (a, a_store, _ka) = node(&GroupKey::generate()).await;
+        let (b, b_store, _kb) = node(&GroupKey::generate()).await; // different key
 
         a_store.insert(&text("secret"), None, false).unwrap();
         sync(&a, &b).await; // AEAD open fails per row → nothing merges
         assert!(b_store.list(100).unwrap().is_empty());
+    }
+
+    /// After a revoke-rotation, the surviving peer adopts the new key over sync
+    /// (no re-pair) and can read rows sealed under it.
+    #[tokio::test]
+    async fn rotated_key_distributes_to_survivor() {
+        let gk = GroupKey::generate();
+        let (a, a_store, a_keys) = node(&gk).await;
+        let (b, b_store, b_keys) = node(&gk).await;
+
+        // A and B know each other on the allowlist (recipient ↔ node id), as
+        // pairing would have recorded.
+        a_store
+            .add_device(&b_keys.recipient(), "b", &b.endpoint_id())
+            .unwrap();
+        b_store
+            .add_device(&a_keys.recipient(), "a", &a.endpoint_id())
+            .unwrap();
+
+        // A rotates (as a revoke would), then writes a row under the new key.
+        a_keys.rotate().unwrap();
+        assert_eq!(a_keys.epoch(), 1);
+        let rec = a_store.insert(&text("after rotation"), None, false).unwrap();
+
+        // One sync: A hands B the wrapped new key, then the row merges under it.
+        sync(&a, &b).await;
+        assert_eq!(b_keys.epoch(), 1, "survivor adopted the rotated key");
+        let on_b = b_store.list(100).unwrap();
+        assert_eq!(on_b.len(), 1);
+        assert_eq!(on_b[0].id, rec.id);
     }
 }

@@ -486,6 +486,20 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// The age recipient of the allowlisted device with this iroh node id, if
+    /// any. Used to wrap a rotated group key to the peer we're syncing with.
+    pub fn device_recipient(&self, endpoint_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let r = conn
+            .query_row(
+                "SELECT recipient FROM devices WHERE endpoint_id = ?1",
+                params![endpoint_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(r)
+    }
+
     /// The device allowlist, oldest-first.
     pub fn list_devices(&self) -> Result<Vec<DeviceRow>> {
         let conn = self.conn.lock().expect("store mutex poisoned");

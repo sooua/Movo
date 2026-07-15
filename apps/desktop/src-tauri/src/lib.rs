@@ -283,13 +283,13 @@ pub fn run() {
             {
                 let sync_state = app.state::<pairing::SyncState>();
                 let sk = sync_state.iroh_secret();
-                let group = sync_state.group_handle();
+                let keys = sync_state.keys();
                 let sync_store = store.clone();
                 tauri::async_runtime::spawn(async move {
                     let node = match movo_sync::SyncNode::spawn_from_bytes(
                         sk,
                         sync_store.clone(),
-                        group,
+                        keys,
                     )
                     .await
                     {
