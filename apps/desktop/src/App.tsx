@@ -25,6 +25,23 @@ interface Config {
   retention_days: number | null;
 }
 
+interface DeviceRow {
+  recipient: string;
+  name: string;
+  added_at: number;
+}
+
+interface SyncInfo {
+  name: string;
+  recipient: string;
+  epoch: number;
+}
+
+interface PairingInfo {
+  code: string;
+  token: string;
+}
+
 const KIND_ICON: Record<Item["kind"], string> = {
   text: "¶",
   url: "↗",
@@ -383,10 +400,143 @@ function Settings({
         />
         <button className="chip" onClick={addApp}>add</button>
       </div>
+      <Devices flash={flash} />
       <div className="set-actions">
         <button className="chip" onClick={onClose}>cancel</button>
         <button className="chip active" onClick={save}>save</button>
       </div>
+    </div>
+  );
+}
+
+// Device pairing + allowlist (phase 5). Host shows a code + token; guest pastes
+// them. Listed devices can be revoked (which rotates the group key on the Rust
+// side). Pairing itself needs both devices reachable on the LAN.
+function Devices({ flash }: { flash: (m: string) => void }) {
+  const [info, setInfo] = useState<SyncInfo | null>(null);
+  const [devices, setDevices] = useState<DeviceRow[]>([]);
+  const [pairing, setPairing] = useState<PairingInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [joinToken, setJoinToken] = useState("");
+  const [joinCode, setJoinCode] = useState("");
+  const [showJoin, setShowJoin] = useState(false);
+
+  function refresh() {
+    invoke<SyncInfo>("sync_info").then(setInfo).catch(() => {});
+    invoke<DeviceRow[]>("list_devices").then(setDevices).catch(() => {});
+  }
+  useEffect(() => {
+    refresh();
+    const uns = [
+      listen<string>("device-paired", (e) => {
+        flash(`Paired ${e.payload}`);
+        setPairing(null);
+        refresh();
+      }),
+      listen<string>("pairing-failed", (e) => {
+        flash(`Pairing failed: ${e.payload}`);
+        setPairing(null);
+      }),
+    ];
+    return () => uns.forEach((u) => u.then((f) => f()));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function startPairing() {
+    setBusy(true);
+    try {
+      setPairing(await invoke<PairingInfo>("pairing_start"));
+    } catch (err) {
+      flash(`Could not start pairing: ${err}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doJoin() {
+    if (!joinToken.trim() || !joinCode.trim()) {
+      flash("Enter both the token and the code");
+      return;
+    }
+    setBusy(true);
+    try {
+      await invoke("pairing_join", { token: joinToken.trim(), code: joinCode.trim() });
+      flash("Joined — group key received");
+      setShowJoin(false);
+      setJoinToken("");
+      setJoinCode("");
+      refresh();
+    } catch (err) {
+      flash(`Join failed: ${err}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revoke(recipient: string) {
+    try {
+      await invoke("remove_device", { recipient });
+      flash("Device revoked — group key rotated");
+      refresh();
+    } catch (err) {
+      flash(`Could not revoke: ${err}`);
+    }
+  }
+
+  return (
+    <div className="devices">
+      <label className="set-label">
+        Devices{info ? ` — this: ${info.name} (epoch ${info.epoch})` : ""}
+      </label>
+      <ul className="excl">
+        {devices.length === 0 && <li className="empty">no paired devices</li>}
+        {devices.map((d) => (
+          <li key={d.recipient} className="row">
+            <span className="preview" title={d.recipient}>{d.name}</span>
+            <button className="act" title="revoke" onClick={() => revoke(d.recipient)}>✕</button>
+          </li>
+        ))}
+      </ul>
+
+      {pairing ? (
+        <div className="pair-show">
+          <label className="set-label">Code (read to the other device)</label>
+          <div className="pair-code">{pairing.code}</div>
+          <label className="set-label">Token (paste on the other device)</label>
+          <textarea className="search pair-token" readOnly rows={3} value={pairing.token} />
+          <span className="set-label">Waiting for the other device to join…</span>
+        </div>
+      ) : showJoin ? (
+        <div className="pair-join">
+          <label className="set-label">Paste the token from the other device</label>
+          <textarea
+            className="search pair-token"
+            rows={3}
+            value={joinToken}
+            placeholder="pairing token"
+            onChange={(e) => setJoinToken(e.target.value)}
+          />
+          <div className="excl-add">
+            <input
+              className="search"
+              value={joinCode}
+              placeholder="6-digit code"
+              onChange={(e) => setJoinCode(e.target.value)}
+            />
+            <button className="chip active" disabled={busy} onClick={doJoin}>join</button>
+            <button className="chip" onClick={() => setShowJoin(false)}>cancel</button>
+          </div>
+        </div>
+      ) : (
+        <div className="excl-add">
+          <button className="chip" disabled={busy} onClick={startPairing}>
+            Add device (show code)
+          </button>
+          <button className="chip" disabled={busy} onClick={() => setShowJoin(true)}>
+            Enter code
+          </button>
+        </div>
+      )}
     </div>
   );
 }

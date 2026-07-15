@@ -36,6 +36,16 @@ pub struct Record {
     pub updated_at: i64,
 }
 
+/// A paired device on the allowlist (phase 5, step 4). `recipient` is the
+/// device's age X25519 public key (`age1…`) that the group key is wrapped to;
+/// `name` is a human label shown in the settings UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceRow {
+    pub recipient: String,
+    pub name: String,
+    pub added_at: i64,
+}
+
 /// A full row + content as exchanged between devices for sync (phase 5). The
 /// `hlc` field carries the Last-Write-Wins ordering token; everything else is
 /// the plaintext payload the sync layer encrypts before it leaves the device.
@@ -416,6 +426,70 @@ impl Store {
             }
         }
     }
+
+    /// Read a `sync_meta` value by key. Generic persistence for phase-5 pairing
+    /// state (device identity secret, group key, epoch) that the crypto/desktop
+    /// layers own — the store stays crypto-agnostic and just keeps the bytes.
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let v = conn
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v)
+    }
+
+    /// Upsert a `sync_meta` value.
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Add (or rename) a device on the allowlist. Keyed by its `recipient`
+    /// public key, so re-pairing the same device just refreshes its label.
+    pub fn add_device(&self, recipient: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO devices (recipient, name, added_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(recipient) DO UPDATE SET name = ?2",
+            params![recipient, name, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Revoke a device. The caller rotates the group key afterwards so the
+    /// removed recipient can no longer unwrap it (see the desktop `remove_device`
+    /// command). Returns whether a row was actually removed.
+    pub fn remove_device(&self, recipient: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let n = conn.execute("DELETE FROM devices WHERE recipient = ?1", params![recipient])?;
+        Ok(n > 0)
+    }
+
+    /// The device allowlist, oldest-first.
+    pub fn list_devices(&self) -> Result<Vec<DeviceRow>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn
+            .prepare("SELECT recipient, name, added_at FROM devices ORDER BY added_at ASC")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DeviceRow {
+                    recipient: r.get(0)?,
+                    name: r.get(1)?,
+                    added_at: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
 }
 
 /// Collect the `id` column of a query into a Vec.
@@ -470,6 +544,11 @@ fn migrate(conn: &Connection) -> Result<String> {
         CREATE TABLE IF NOT EXISTS sync_meta (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS devices (
+            recipient TEXT PRIMARY KEY,
+            name      TEXT NOT NULL,
+            added_at  INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_items_active
             ON clipboard_items(is_deleted, is_favorite, updated_at);
@@ -881,6 +960,34 @@ mod tests {
         assert!(list.iter().any(|r| r.id == "remote-device-row"));
         // Content + FTS came across too.
         assert_eq!(s.search("peer", 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn device_allowlist_add_remove_and_meta() {
+        let s = mem();
+        assert!(s.list_devices().unwrap().is_empty());
+
+        s.add_device("age1aaa", "laptop").unwrap();
+        s.add_device("age1bbb", "phone").unwrap();
+        assert_eq!(s.list_devices().unwrap().len(), 2);
+
+        // Re-pairing renames in place, no duplicate.
+        s.add_device("age1aaa", "work-laptop").unwrap();
+        let devs = s.list_devices().unwrap();
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].name, "work-laptop");
+
+        // Revoke drops exactly one; removing again is a no-op.
+        assert!(s.remove_device("age1aaa").unwrap());
+        assert!(!s.remove_device("age1aaa").unwrap());
+        assert_eq!(s.list_devices().unwrap().len(), 1);
+        assert_eq!(s.list_devices().unwrap()[0].recipient, "age1bbb");
+
+        // Generic meta round-trips + upserts.
+        assert_eq!(s.meta_get("epoch").unwrap(), None);
+        s.meta_set("epoch", "1").unwrap();
+        s.meta_set("epoch", "2").unwrap();
+        assert_eq!(s.meta_get("epoch").unwrap().as_deref(), Some("2"));
     }
 
     #[test]

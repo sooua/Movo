@@ -6,6 +6,9 @@
 //!
 //! No network here: pure local crypto, fully unit-testable on any platform.
 
+mod pairing;
+pub use pairing::{PairKey, Pairing};
+
 use std::io::{Read, Write};
 
 use anyhow::{anyhow, Result};

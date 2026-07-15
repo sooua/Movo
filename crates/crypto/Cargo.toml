@@ -14,3 +14,12 @@ chacha20poly1305 = "0.10"
 age = "0.11"
 # OS CSPRNG for key/nonce generation.
 getrandom = "0.2"
+# SPAKE2 short-code pairing (magic-wormhole model). Pinned: 0.4.0 is the last
+# stable release (2023-07), crate is real-PAKE but unaudited — we run it once per
+# pairing (it bootstraps durable age keys), never on the sync hot path. Watch
+# RustCrypto/PAKEs advisories; 0.5.x is pre-release only as of 2026-01.
+spake2 = "=0.4.0"
+# Stretch the SPAKE2 shared secret to a fixed 32-byte transfer key (robust to
+# the raw secret's length). Standard RustCrypto KDF.
+hkdf = "0.12"
+sha2 = "0.10"

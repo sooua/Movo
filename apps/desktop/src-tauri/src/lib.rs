@@ -2,6 +2,7 @@
 //! commands to the React overlay.
 
 mod config;
+mod pairing;
 
 use std::sync::Arc;
 
@@ -268,6 +269,10 @@ pub fn run() {
             let store = Arc::new(Store::open(dir.join("history.db"))?);
             app.manage(store.clone());
 
+            // Phase-5 pairing state: durable device identity + founding group
+            // key (created on first run). Commands use it to add/revoke devices.
+            app.manage(pairing::SyncState::init(store.clone())?);
+
             // Enforce retention once at startup (catches items that aged out
             // while the app was closed).
             let boot_cfg = settings.get();
@@ -328,6 +333,11 @@ pub fn run() {
             set_config,
             clear_history,
             validate_hotkey,
+            pairing::sync_info,
+            pairing::list_devices,
+            pairing::pairing_start,
+            pairing::pairing_join,
+            pairing::remove_device,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Movo");

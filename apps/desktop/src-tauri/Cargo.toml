@@ -22,3 +22,6 @@ enigo = "0.6"
 base64 = "0.22"
 movo-clipboard = { path = "../../../crates/clipboard" }
 movo-store = { path = "../../../crates/store" }
+movo-crypto = { path = "../../../crates/crypto" }
+movo-sync = { path = "../../../crates/sync" }
+getrandom = "0.2"

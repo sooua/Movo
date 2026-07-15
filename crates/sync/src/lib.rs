@@ -16,6 +16,9 @@
 //! Scope (step 3): the [`sync_with`](SyncNode::sync_with) / [`serve`](SyncNode::serve)
 //! primitives only. mDNS discovery + a periodic auto-dial loop land in step 5.
 
+pub mod pairing;
+pub use pairing::{join, HostGrant, JoinerHello, PairingHost};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},

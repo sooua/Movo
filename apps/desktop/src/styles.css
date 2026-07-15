@@ -280,3 +280,31 @@ body {
   gap: 6px;
   margin-top: 6px;
 }
+.devices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border-2);
+  padding-top: 6px;
+  margin-top: 6px;
+}
+.pair-show,
+.pair-join {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pair-code {
+  font-family: ui-monospace, monospace;
+  font-size: 22px;
+  letter-spacing: 4px;
+  text-align: center;
+  padding: 6px;
+  color: var(--accent);
+}
+.pair-token {
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+  resize: none;
+  word-break: break-all;
+}
