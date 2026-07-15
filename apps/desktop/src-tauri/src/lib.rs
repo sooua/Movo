@@ -41,7 +41,10 @@ fn place_on_clipboard(id: &str, store: &Store) -> Result<(), String> {
         return movo_clipboard::write_text(&text).map_err(|e| e.to_string());
     }
     if let Some(png) = store.image_png(id).map_err(|e| e.to_string())? {
-        return movo_clipboard::write_image(&png).map_err(|e| e.to_string());
+        return movo_clipboard::write_image(&png).map_err(|e| {
+            eprintln!("[movo] write_image failed ({} bytes): {e:#}", png.len());
+            e.to_string()
+        });
     }
     Err("item has no text or image payload".to_string())
 }

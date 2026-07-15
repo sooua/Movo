@@ -49,16 +49,33 @@ pub fn write_text(text: &str) -> Result<()> {
 
 /// Write a stored PNG image back to the system clipboard. Decodes the PNG to the
 /// RGBA8 buffer arboard expects.
+///
+/// Retries on Windows error 1418 ("thread does not have a clipboard open"):
+/// `set_image` writes several formats and can transiently lose the clipboard to
+/// another holder (e.g. our own poll watcher). A few short retries clear it.
 pub fn write_image(png: &[u8]) -> Result<()> {
     let img = image::load_from_memory(png)?.to_rgba8();
     let (width, height) = img.dimensions();
-    let data = arboard::ImageData {
-        width: width as usize,
-        height: height as usize,
-        bytes: std::borrow::Cow::Owned(img.into_raw()),
-    };
-    arboard::Clipboard::new()?.set_image(data)?;
-    Ok(())
+    let raw = img.into_raw();
+    let mut last_err = None;
+    for attempt in 0..6 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let data = arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: std::borrow::Cow::Borrowed(&raw),
+        };
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_image(data)) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "clipboard set_image failed after retries: {}",
+        last_err.expect("loop ran at least once")
+    ))
 }
 
 /// A running clipboard watcher. Dropping it stops the background thread.

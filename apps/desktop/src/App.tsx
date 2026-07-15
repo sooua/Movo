@@ -185,8 +185,8 @@ export function App() {
     try {
       const pasted = await invoke<boolean>("paste_item", { id: it.id });
       if (!pasted) flash("Copied — paste manually");
-    } catch {
-      flash("Could not paste item");
+    } catch (e) {
+      flash(`Paste failed: ${e}`);
     }
   }
   async function del(id: string) {
