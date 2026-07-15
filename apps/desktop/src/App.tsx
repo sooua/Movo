@@ -31,7 +31,7 @@ interface Item {
   updated_at: number;
 }
 
-type Filter = "all" | "text" | "url" | "image" | "favorite";
+type Filter = "all" | "text" | "url" | "image" | "favorite" | "secret";
 type Theme = "light" | "dark";
 
 interface Config {
@@ -64,6 +64,15 @@ function KindIcon({ kind }: { kind: Item["kind"] }) {
   return <Type {...p} />;
 }
 
+function MovoMark({ size = 24 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 120 120" className="mark" data-tauri-drag-region>
+      <rect x="10" y="12" width="76" height="88" rx="16" fill="#e7b8a8" />
+      <rect x="34" y="30" width="76" height="88" rx="16" fill="#c96442" />
+    </svg>
+  );
+}
+
 function relTime(ms: number): string {
   const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (s < 60) return `${s}s`;
@@ -79,6 +88,36 @@ function loadTheme(): Theme {
 }
 function applyTheme(theme: Theme) {
   document.documentElement.setAttribute("data-theme", theme);
+}
+
+// Build a Tauri accelerator from a keydown. `CommandOrControl` maps to ⌘/Ctrl
+// per OS on the Rust side. Requires a modifier + a letter/digit/F-key.
+function accelFromEvent(e: React.KeyboardEvent): string | null {
+  const k = e.key;
+  if (["Control", "Meta", "Alt", "Shift"].includes(k)) return null;
+  const mods: string[] = [];
+  if (e.metaKey || e.ctrlKey) mods.push("CommandOrControl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (mods.length === 0) return null;
+  let key: string;
+  if (k.length === 1) key = k.toUpperCase();
+  else if (/^F\d{1,2}$/.test(k)) key = k;
+  else if (k === " ") key = "Space";
+  else if (k.startsWith("Arrow")) key = k.slice(5);
+  else return null;
+  return [...mods, key].join("+");
+}
+
+function prettyAccel(accel: string, os: string): string {
+  const mac = os === "macos";
+  const parts = accel.split("+").map((p) => {
+    if (p === "CommandOrControl") return mac ? "⌘" : "Ctrl";
+    if (p === "Alt") return mac ? "⌥" : "Alt";
+    if (p === "Shift") return mac ? "⇧" : "Shift";
+    return p;
+  });
+  return parts.join(mac ? " " : " + ");
 }
 
 export function App() {
@@ -125,6 +164,7 @@ export function App() {
   const visible = useMemo(() => {
     return items.filter((it) => {
       if (filter === "favorite") return it.is_favorite;
+      if (filter === "secret") return it.is_sensitive;
       if (filter !== "all") return it.kind === filter;
       return true;
     });
@@ -190,18 +230,20 @@ export function App() {
     }
   }
 
-  const filters: Filter[] = ["all", "text", "url", "image", "favorite"];
+  const filters: Filter[] = ["all", "text", "url", "image", "favorite", "secret"];
   const filterLabel: Record<Filter, Key> = {
     all: "filter_all",
     text: "filter_text",
     url: "filter_url",
     image: "filter_image",
     favorite: "filter_favorite",
+    secret: "filter_secret",
   };
 
   return (
     <div className="app" onKeyDown={onKeyDown}>
       <header className="titlebar" data-tauri-drag-region>
+        <MovoMark size={24} />
         <span className="brand" data-tauri-drag-region>Movo</span>
         <span className="count" data-tauri-drag-region>
           {visible.length} {tr("items")}
@@ -263,7 +305,7 @@ export function App() {
                   onClick={() => setSelected(i)}
                   onDoubleClick={() => activate(it)}
                 >
-                  <span className="idx">{i < 9 ? i + 1 : ""}</span>
+                  <span className={i < 9 ? "idx hot" : "idx"}>{i + 1}</span>
                   <span className="kind">
                     {it.is_sensitive ? <Lock size={15} className="kicon" /> : <KindIcon kind={it.kind} />}
                   </span>
@@ -362,8 +404,11 @@ function Settings({
   const [maxItems, setMaxItems] = useState("");
   const [retentionDays, setRetentionDays] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmAll, setConfirmAll] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [cat, setCat] = useState<"general" | "history" | "devices">("general");
+  const [os, setOs] = useState("windows");
+  const [recording, setRecording] = useState(false);
 
   useEffect(() => {
     invoke<Config>("get_config").then((c) => {
@@ -373,7 +418,19 @@ function Settings({
       setRetentionDays(c.retention_days?.toString() ?? "");
     });
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
+    invoke<string>("platform").then(setOs).catch(() => {});
   }, []);
+
+  async function applyHotkey(accel: string) {
+    try {
+      const active = await invoke<string>("set_hotkey", { accel });
+      setHotkey(active);
+      flash(`${tr("hotkey_label")}: ${prettyAccel(active, os)}`);
+    } catch (e) {
+      flash(`${tr("hotkey_label")}: ${e}`);
+    }
+    setRecording(false);
+  }
 
   useEffect(() => {
     let alive = true;
@@ -436,6 +493,30 @@ function Settings({
     setConfirmClear(false);
   }
 
+  async function clearAll() {
+    if (!confirmAll) {
+      setConfirmAll(true);
+      return;
+    }
+    try {
+      const n = await invoke<number>("clear_history", { keepFavorites: false });
+      flash(`Cleared ${n}`);
+      refresh();
+    } catch {
+      flash("Could not clear history");
+    }
+    setConfirmAll(false);
+  }
+
+  async function exportHistory() {
+    try {
+      const path = await invoke<string>("export_history");
+      flash(`${tr("export")} → ${path}`);
+    } catch (e) {
+      flash(`Export failed: ${e}`);
+    }
+  }
+
   function addApp() {
     const a = newApp.trim();
     if (a && !apps.includes(a)) setApps([...apps, a]);
@@ -465,20 +546,27 @@ function Settings({
                 <button className={lang === "en" ? "chip active" : "chip"} onClick={() => onLang("en")}>English</button>
                 <button className={lang === "zh" ? "chip active" : "chip"} onClick={() => onLang("zh")}>简体中文</button>
               </div>
-              <label className="set-label">
-                {tr("hotkey_label")}
-                {hotkey.trim() !== "" && (
-                  <span className={hotkeyOk ? "set-ok" : "set-bad"}>
-                    {hotkeyOk ? " ✓" : ` ✗ ${tr("invalid")}`}
-                  </span>
+              <label className="set-label">{tr("hotkey_label")}</label>
+              <div className="hk-row">
+                {recording ? (
+                  <input
+                    className="search hk-capture"
+                    autoFocus
+                    readOnly
+                    placeholder={tr("hotkey_press")}
+                    onBlur={() => setRecording(false)}
+                    onKeyDown={(e) => {
+                      e.preventDefault();
+                      const a = accelFromEvent(e);
+                      if (a) applyHotkey(a);
+                    }}
+                  />
+                ) : (
+                  <span className="hk-display">{hotkey ? prettyAccel(hotkey, os) : tr("hotkey_auto")}</span>
                 )}
-              </label>
-              <input
-                className="search"
-                value={hotkey}
-                placeholder="CommandOrControl+Alt+H"
-                onChange={(e) => setHotkey(e.target.value)}
-              />
+                <button className="chip" onClick={() => setRecording(true)}>{tr("hotkey_record")}</button>
+                <button className="chip" onClick={() => applyHotkey("")}>{tr("hotkey_auto")}</button>
+              </div>
               <button className={autostart ? "chip active" : "chip"} onClick={toggleAutostart}>
                 {autostart ? "✓ " : ""}{tr("launch_login")}
               </button>
@@ -513,6 +601,14 @@ function Settings({
               >
                 {confirmClear ? tr("clear_confirm") : tr("clear_history")}
               </button>
+              <button
+                className={confirmAll ? "chip active" : "chip"}
+                onClick={clearAll}
+                onMouseLeave={() => setConfirmAll(false)}
+              >
+                {confirmAll ? tr("clear_confirm") : tr("clear_all")}
+              </button>
+              <button className="chip" onClick={exportHistory}>{tr("export")}</button>
               <label className="set-label">{tr("excluded_label")}</label>
               <ul className="excl">
                 {apps.length === 0 && <li className="empty">{tr("none")}</li>}

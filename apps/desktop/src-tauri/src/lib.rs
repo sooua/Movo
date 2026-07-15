@@ -139,6 +139,53 @@ fn clear_history(keep_favorites: bool, store: State<Arc<Store>>) -> Result<usize
     store.clear(keep_favorites).map_err(|e| e.to_string())
 }
 
+/// Export history to a JSON file in the user's Downloads folder; returns the
+/// written path. Image bytes are omitted (only a `has_image` flag) to keep the
+/// file lean — text/url payloads export in full. Sensitive items are included
+/// but flagged, so treat the file as plaintext-sensitive.
+#[tauri::command]
+fn export_history(app: tauri::AppHandle, store: State<Arc<Store>>) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct Exported {
+        id: String,
+        kind: String,
+        text: Option<String>,
+        has_image: bool,
+        source_app: Option<String>,
+        is_favorite: bool,
+        is_sensitive: bool,
+        created_at: i64,
+    }
+    let rows = store.changes_since(None).map_err(|e| e.to_string())?;
+    let items: Vec<Exported> = rows
+        .into_iter()
+        .filter(|r| !r.is_deleted)
+        .map(|r| Exported {
+            id: r.id,
+            kind: r.kind,
+            text: r.plain_text,
+            has_image: r.image_png.is_some(),
+            source_app: r.source_app,
+            is_favorite: r.is_favorite,
+            is_sensitive: r.is_sensitive,
+            created_at: r.created_at,
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
+    let dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| e.to_string())?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("movo-history-{ts}.json"));
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// True if `accel` is a parseable global-shortcut accelerator, so the settings
 /// panel can flag a typo before it silently falls back to auto-probe on restart.
 /// Blank is treated as valid (blank = auto-probe a free chord).
@@ -206,6 +253,57 @@ fn send_paste_keystroke() -> bool {
     pasted
 }
 
+/// (Re)register the overlay toggle hotkey: clear existing, then try `preferred`
+/// (if any) followed by the fallback candidates, keeping the first free one.
+/// Returns the accelerator that actually registered.
+fn register_overlay_hotkey(app: &tauri::AppHandle, preferred: Option<&str>) -> Option<String> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    let candidates = preferred.into_iter().chain(HOTKEY_CANDIDATES.iter().copied());
+    for cand in candidates {
+        let Ok(shortcut) = cand.parse::<Shortcut>() else {
+            continue;
+        };
+        let ok = gs
+            .on_shortcut(shortcut, move |app, _shortcut, event| {
+                if event.state == ShortcutState::Pressed {
+                    if let Some(win) = app.get_webview_window("main") {
+                        toggle_overlay(&win);
+                    }
+                }
+            })
+            .is_ok();
+        if ok {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// Re-register the overlay hotkey live (no restart) and persist it. `CommandOrControl`
+/// maps to ⌘ on macOS and Ctrl elsewhere. Empty `accel` = auto-probe a free chord.
+/// Returns the accelerator that actually registered.
+#[tauri::command]
+fn set_hotkey(
+    app: tauri::AppHandle,
+    accel: String,
+    settings: State<Arc<Settings>>,
+) -> Result<String, String> {
+    let pref = accel.trim();
+    let active = register_overlay_hotkey(&app, if pref.is_empty() { None } else { Some(pref) })
+        .ok_or_else(|| "no free hotkey could be registered".to_string())?;
+    let mut cfg = settings.get();
+    cfg.hotkey = if pref.is_empty() { None } else { Some(pref.to_string()) };
+    settings.set(cfg).map_err(|e| e.to_string())?;
+    Ok(active)
+}
+
+/// Target OS (`macos` / `windows` / `linux`), so the UI can show ⌘ vs Ctrl.
+#[tauri::command]
+fn platform() -> String {
+    std::env::consts::OS.to_string()
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -219,42 +317,13 @@ pub fn run() {
             let settings = Arc::new(Settings::load(&dir));
             app.manage(settings.clone());
 
-            // Global hotkey → toggle overlay. Registered entirely on the Rust
-            // side, so no frontend capability grant is required. Try the user's
-            // configured chord first (if any), then fall back to candidates,
-            // keeping the first that's free; a clash must not abort startup
-            // (other tools commonly hold common chords).
+            // Global hotkey → toggle overlay. Registered on the Rust side (no
+            // frontend capability needed); the user's configured chord first,
+            // then fallbacks. Re-registered live by the `set_hotkey` command.
             let configured = settings.get().hotkey;
-            let candidates = configured
-                .as_deref()
-                .into_iter()
-                .chain(HOTKEY_CANDIDATES.iter().copied());
-            let mut active_hotkey = None;
-            for cand in candidates {
-                let Ok(shortcut) = cand.parse::<Shortcut>() else {
-                    continue;
-                };
-                let registered = app
-                    .global_shortcut()
-                    .on_shortcut(shortcut, move |app, _shortcut, event| {
-                        if event.state == ShortcutState::Pressed {
-                            if let Some(win) = app.get_webview_window("main") {
-                                toggle_overlay(&win);
-                            }
-                        }
-                    })
-                    .is_ok();
-                if registered {
-                    active_hotkey = Some(cand.to_string());
-                    break;
-                }
-            }
-            match active_hotkey {
+            match register_overlay_hotkey(app.handle(), configured.as_deref()) {
                 Some(h) => eprintln!("[movo] overlay hotkey: {h}"),
-                None => eprintln!(
-                    "[movo] no hotkey could be registered (all candidates taken); \
-                     overlay cannot be summoned until one is freed"
-                ),
+                None => eprintln!("[movo] no hotkey could be registered (all candidates taken)"),
             }
 
             // Closing the window hides it to the tray instead of quitting — the
@@ -413,7 +482,10 @@ pub fn run() {
             get_config,
             set_config,
             clear_history,
+            export_history,
             validate_hotkey,
+            set_hotkey,
+            platform,
             get_autostart,
             set_autostart,
             pairing::sync_info,

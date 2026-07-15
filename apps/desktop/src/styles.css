@@ -91,6 +91,11 @@ body {
   user-select: none;
   flex: none;
 }
+.mark {
+  flex: none;
+  display: block;
+  margin-right: -4px;
+}
 .brand {
   font-family: var(--serif);
   font-weight: 500;
@@ -161,7 +166,7 @@ body {
 
 /* search */
 .search {
-  margin: 4px 14px 8px;
+  margin: 14px 14px 8px;
   padding: 9px 12px;
   border: 1px solid var(--border-2);
   border-radius: 12px;
@@ -243,11 +248,15 @@ body {
 }
 .idx {
   flex: 0 0 auto;
-  width: 15px;
+  min-width: 18px;
   text-align: center;
   font-size: 11px;
   color: var(--fg-3);
   font-variant-numeric: tabular-nums;
+}
+.idx.hot {
+  color: var(--accent);
+  font-weight: 600;
 }
 .row:first-child {
   border-top: none;
@@ -392,6 +401,25 @@ body {
 }
 .set-pane .search {
   margin: 0;
+}
+.hk-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.hk-display {
+  flex: 1;
+  padding: 9px 12px;
+  border: 1px solid var(--border-2);
+  border-radius: 12px;
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 14px;
+  color: var(--fg);
+}
+.hk-capture {
+  flex: 1;
+  border-color: var(--accent) !important;
 }
 .set-label {
   font-size: 11px;
