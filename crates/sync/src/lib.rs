@@ -434,7 +434,7 @@ mod tests {
         let (b, b_store, _kb) = node(&gk).await;
 
         // A inserts → dial B → row appears on B.
-        let rec = a_store.insert(&text("hello from A"), None, false).unwrap();
+        let rec = a_store.insert(&text("hello from A"), None, false, "").unwrap();
         sync(&a, &b).await;
         let on_b = b_store.list(100).unwrap();
         assert_eq!(on_b.len(), 1);
@@ -458,7 +458,7 @@ mod tests {
         let (a, a_store, _ka) = node(&gk).await;
         let (b, b_store, _kb) = node(&gk).await;
 
-        let rec = a_store.insert(&text("shared"), None, false).unwrap();
+        let rec = a_store.insert(&text("shared"), None, false, "").unwrap();
         sync(&a, &b).await; // both hold the row
 
         // A favorites (older HLC); B then un-favorites. B merged A's clock during
@@ -486,7 +486,7 @@ mod tests {
         let (a, a_store, _ka) = node(&gk).await;
         let (b, b_store, _kb) = node(&gk).await;
 
-        b_store.insert(&text("from b"), None, false).unwrap();
+        b_store.insert(&text("from b"), None, false, "").unwrap();
         sync(&a, &b).await; // a pulls b's row → advances + persists cursor for b
 
         let key = format!("cursor:{}", b.endpoint_id());
@@ -501,7 +501,7 @@ mod tests {
         let (a, a_store, _ka) = node(&GroupKey::generate()).await;
         let (b, b_store, _kb) = node(&GroupKey::generate()).await; // different key
 
-        a_store.insert(&text("secret"), None, false).unwrap();
+        a_store.insert(&text("secret"), None, false, "").unwrap();
         sync(&a, &b).await; // AEAD open fails per row → nothing merges
         assert!(b_store.list(100).unwrap().is_empty());
     }
@@ -526,7 +526,7 @@ mod tests {
         // A rotates (as a revoke would), then writes a row under the new key.
         a_keys.rotate().unwrap();
         assert_eq!(a_keys.epoch(), 1);
-        let rec = a_store.insert(&text("after rotation"), None, false).unwrap();
+        let rec = a_store.insert(&text("after rotation"), None, false, "").unwrap();
 
         // One sync: A hands B the wrapped new key, then the row merges under it.
         sync(&a, &b).await;

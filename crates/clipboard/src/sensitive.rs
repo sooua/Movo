@@ -93,15 +93,28 @@ fn is_high_entropy_secret(text: &str) -> bool {
     if t.len() < 20 || t.len() > 200 || t.chars().any(char::is_whitespace) {
         return false;
     }
-    // URLs are structured, not opaque secrets — a token embedded in one is
-    // still caught by the pattern list above.
-    if t.contains("://") {
+    // URLs, hosts, and file paths are structured, not opaque secrets — any real
+    // token embedded in one is still caught by the pattern list above. This also
+    // covers scheme-less forms like `github.com/user/repo` (no `://`), which
+    // otherwise trip the entropy heuristic.
+    if is_url_or_host(t) {
         return false;
     }
     if char_classes(t) < 3 {
         return false;
     }
     shannon_entropy(t) > 3.5
+}
+
+/// A URL, path, or bare hostname (`foo.bar.com`) — structured, not an opaque
+/// secret token.
+fn is_url_or_host(t: &str) -> bool {
+    if t.contains("://") || t.contains('/') {
+        return true;
+    }
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$").unwrap())
+        .is_match(t)
 }
 
 fn char_classes(s: &str) -> u8 {
@@ -174,6 +187,17 @@ mod tests {
             t("e3f3c109fa8e4df4bcc33e18b3df60d5aa11bb22"),
             Sensitivity::Normal
         );
+    }
+
+    #[test]
+    fn scheme_less_urls_and_hosts_not_flagged() {
+        // Regression: a bare GitHub path (no scheme) tripped the entropy
+        // heuristic (3 char classes, entropy > 3.5) → false-positive secret.
+        assert_eq!(
+            t("github.com/reallysec/RST-Prometheus-AI-Copilot"),
+            Sensitivity::Normal
+        );
+        assert_eq!(t("sub.example.co.uk"), Sensitivity::Normal);
     }
 
     #[test]

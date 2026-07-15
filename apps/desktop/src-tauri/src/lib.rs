@@ -444,15 +444,19 @@ pub fn run() {
                     }
                 }
                 // Privacy gate 2: never store private keys; flag tokens/secrets.
-                let is_sensitive = match movo_clipboard::classify(&item) {
+                // Split flagged secrets into "key" (token/API key) vs "password"
+                // (high-entropy) so the UI can filter them separately.
+                let (is_sensitive, secret_kind) = match movo_clipboard::classify(&item) {
                     Sensitivity::Blocked(reason) => {
                         eprintln!("[movo] dropped sensitive clipboard content ({reason})");
                         return;
                     }
-                    Sensitivity::Sensitive(_) => true,
-                    Sensitivity::Normal => false,
+                    Sensitivity::Sensitive(reason) => {
+                        (true, if reason == "high_entropy" { "password" } else { "key" })
+                    }
+                    Sensitivity::Normal => (false, ""),
                 };
-                match store.insert(&item, source.as_deref(), is_sensitive) {
+                match store.insert(&item, source.as_deref(), is_sensitive, secret_kind) {
                     Ok(rec) => {
                         let _ = handle.emit("clip-added", rec);
                         // Enforce retention as history grows (cheap no-op when

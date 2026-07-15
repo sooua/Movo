@@ -27,11 +27,12 @@ interface Item {
   source_app: string | null;
   is_favorite: boolean;
   is_sensitive: boolean;
+  secret_kind: string;
   created_at: number;
   updated_at: number;
 }
 
-type Filter = "all" | "text" | "url" | "image" | "favorite" | "secret";
+type Filter = "all" | "text" | "url" | "image" | "favorite" | "key" | "password";
 type Theme = "light" | "dark";
 
 interface Config {
@@ -164,7 +165,8 @@ export function App() {
   const visible = useMemo(() => {
     return items.filter((it) => {
       if (filter === "favorite") return it.is_favorite;
-      if (filter === "secret") return it.is_sensitive;
+      if (filter === "key") return it.secret_kind === "key";
+      if (filter === "password") return it.secret_kind === "password";
       if (filter !== "all") return it.kind === filter;
       return true;
     });
@@ -230,14 +232,15 @@ export function App() {
     }
   }
 
-  const filters: Filter[] = ["all", "text", "url", "image", "favorite", "secret"];
+  const filters: Filter[] = ["all", "text", "url", "image", "favorite", "key", "password"];
   const filterLabel: Record<Filter, Key> = {
     all: "filter_all",
     text: "filter_text",
     url: "filter_url",
     image: "filter_image",
     favorite: "filter_favorite",
-    secret: "filter_secret",
+    key: "filter_key",
+    password: "filter_password",
   };
 
   return (

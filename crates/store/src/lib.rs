@@ -38,6 +38,8 @@ pub struct Record {
     pub source_app: Option<String>,
     pub is_favorite: bool,
     pub is_sensitive: bool,
+    /// "key" (token/API key), "password" (high-entropy), or "" (not sensitive).
+    pub secret_kind: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -68,6 +70,8 @@ pub struct SyncRow {
     pub source_app: Option<String>,
     pub is_favorite: bool,
     pub is_sensitive: bool,
+    #[serde(default)]
+    pub secret_kind: String,
     pub is_deleted: bool,
     pub created_at: i64,
     pub hlc: String,
@@ -132,6 +136,7 @@ impl Store {
         item: &ClipItem,
         source_app: Option<&str>,
         is_sensitive: bool,
+        secret_kind: &str,
     ) -> Result<Record> {
         let hash = item.content_hash();
         let kind = item.kind().as_str();
@@ -160,9 +165,9 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO clipboard_items \
-             (id, content_hash, kind, preview_text, source_app, is_sensitive, created_at, updated_at, last_used_at, hlc) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7, ?8)",
-            params![id, hash, kind, item.preview(), source_app, is_sensitive, now, hlc],
+             (id, content_hash, kind, preview_text, source_app, is_sensitive, secret_kind, created_at, updated_at, last_used_at, hlc) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?9)",
+            params![id, hash, kind, item.preview(), source_app, is_sensitive, secret_kind, now, hlc],
         )?;
         let image = match item {
             ClipItem::Image { png, .. } => Some(png.as_slice()),
@@ -190,7 +195,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
                     c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
-                    i.created_at, i.updated_at \
+                    i.created_at, i.updated_at, i.secret_kind \
              FROM clipboard_fts f \
              JOIN clipboard_items i ON i.id = f.item_id \
              JOIN clipboard_content c ON c.item_id = i.id \
@@ -209,7 +214,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
                     c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
-                    i.created_at, i.updated_at \
+                    i.created_at, i.updated_at, i.secret_kind \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.is_deleted = 0 \
              ORDER BY i.is_favorite DESC, i.updated_at DESC LIMIT ?1",
@@ -339,7 +344,8 @@ impl Store {
         let cur = cursor.unwrap_or("");
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, c.image_png, \
-                    i.source_app, i.is_favorite, i.is_sensitive, i.is_deleted, i.created_at, i.hlc \
+                    i.source_app, i.is_favorite, i.is_sensitive, i.is_deleted, i.created_at, i.hlc, \
+                    i.secret_kind \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.hlc > ?1 ORDER BY i.hlc ASC",
         )?;
@@ -359,6 +365,7 @@ impl Store {
                     is_deleted: r.get(9)?,
                     created_at: r.get(10)?,
                     hlc: r.get(11)?,
+                    secret_kind: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -406,8 +413,8 @@ impl Store {
                 conn.execute(
                     "INSERT INTO clipboard_items \
                      (id, content_hash, kind, preview_text, source_app, is_favorite, \
-                      is_sensitive, is_deleted, created_at, updated_at, hlc) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+                      is_sensitive, secret_kind, is_deleted, created_at, updated_at, hlc) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
                     params![
                         row.id,
                         row.content_hash,
@@ -416,6 +423,7 @@ impl Store {
                         row.source_app,
                         row.is_favorite,
                         row.is_sensitive,
+                        row.secret_kind,
                         row.is_deleted,
                         created,
                         row.hlc,
@@ -557,6 +565,7 @@ fn migrate(conn: &Connection) -> Result<String> {
             source_app    TEXT,
             is_favorite   INTEGER NOT NULL DEFAULT 0,
             is_sensitive  INTEGER NOT NULL DEFAULT 0,
+            secret_kind   TEXT NOT NULL DEFAULT '',
             is_deleted    INTEGER NOT NULL DEFAULT 0,
             created_at    INTEGER NOT NULL,
             updated_at    INTEGER NOT NULL,
@@ -592,6 +601,10 @@ fn migrate(conn: &Connection) -> Result<String> {
     );
     let _ = conn.execute(
         "ALTER TABLE clipboard_items ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE clipboard_items ADD COLUMN secret_kind TEXT NOT NULL DEFAULT ''",
         [],
     );
     // devices predating step 5 lack the iroh node id column.
@@ -740,7 +753,7 @@ fn fetch(conn: &Connection, id: &str) -> Result<Record> {
     let rec = conn.query_row(
         "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
                 c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
-                i.created_at, i.updated_at \
+                i.created_at, i.updated_at, i.secret_kind \
          FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
          WHERE i.id = ?1",
         params![id],
@@ -762,6 +775,7 @@ fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
         is_sensitive: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
+        secret_kind: r.get(11)?,
     })
 }
 
@@ -784,9 +798,9 @@ mod tests {
     fn dedup_bumps_instead_of_duplicating() {
         let s = mem();
         let a = ClipItem::from_text("hello").unwrap();
-        let r1 = s.insert(&a, None, false).unwrap();
+        let r1 = s.insert(&a, None, false, "").unwrap();
         let r2 = s
-            .insert(&ClipItem::from_text("hello\r\n").unwrap(), None, false)
+            .insert(&ClipItem::from_text("hello\r\n").unwrap(), None, false, "")
             .unwrap();
         assert_eq!(r1.id, r2.id, "same content dedups to one row");
         assert_eq!(s.list(100).unwrap().len(), 1);
@@ -795,10 +809,10 @@ mod tests {
     #[test]
     fn distinct_items_persist_and_favorite_floats() {
         let s = mem();
-        s.insert(&ClipItem::from_text("one").unwrap(), None, false)
+        s.insert(&ClipItem::from_text("one").unwrap(), None, false, "")
             .unwrap();
         let two = s
-            .insert(&ClipItem::from_text("two").unwrap(), None, false)
+            .insert(&ClipItem::from_text("two").unwrap(), None, false, "")
             .unwrap();
         s.toggle_favorite(&two.id).unwrap();
         let list = s.list(100).unwrap();
@@ -810,7 +824,7 @@ mod tests {
     #[test]
     fn sensitive_flag_persists() {
         let s = mem();
-        s.insert(&ClipItem::from_text("secret").unwrap(), None, true)
+        s.insert(&ClipItem::from_text("secret").unwrap(), None, true, "key")
             .unwrap();
         assert!(s.list(100).unwrap()[0].is_sensitive);
     }
@@ -819,7 +833,7 @@ mod tests {
     fn delete_hides_from_list() {
         let s = mem();
         let r = s
-            .insert(&ClipItem::from_text("x").unwrap(), None, false)
+            .insert(&ClipItem::from_text("x").unwrap(), None, false, "")
             .unwrap();
         s.delete(&r.id).unwrap();
         assert!(s.list(100).unwrap().is_empty());
@@ -828,10 +842,10 @@ mod tests {
     #[test]
     fn search_matches_prefix_and_hides_deleted() {
         let s = mem();
-        s.insert(&ClipItem::from_text("hello world").unwrap(), None, false)
+        s.insert(&ClipItem::from_text("hello world").unwrap(), None, false, "")
             .unwrap();
         let gone = s
-            .insert(&ClipItem::from_text("goodbye planet").unwrap(), None, false)
+            .insert(&ClipItem::from_text("goodbye planet").unwrap(), None, false, "")
             .unwrap();
         // Prefix match: "wor" finds "world".
         let hits = s.search("wor", 100).unwrap();
@@ -848,7 +862,7 @@ mod tests {
     fn prune_caps_count_but_keeps_favorites() {
         let s = mem();
         for i in 0..5 {
-            s.insert(&ClipItem::from_text(&format!("n{i}")).unwrap(), None, false)
+            s.insert(&ClipItem::from_text(&format!("n{i}")).unwrap(), None, false, "")
                 .unwrap();
         }
         // Favorite the oldest so we can prove it survives the count cap.
@@ -869,7 +883,7 @@ mod tests {
     fn prune_keeps_fresh_tombstones_reclaims_aged() {
         let s = mem();
         let r = s
-            .insert(&ClipItem::from_text("gone").unwrap(), None, false)
+            .insert(&ClipItem::from_text("gone").unwrap(), None, false, "")
             .unwrap();
         s.delete(&r.id).unwrap();
         // Fresh tombstone survives prune (peers may not have synced the delete).
@@ -888,7 +902,7 @@ mod tests {
         }
         assert_eq!(s.prune(None, None).unwrap(), 1);
         let again = s
-            .insert(&ClipItem::from_text("gone").unwrap(), None, false)
+            .insert(&ClipItem::from_text("gone").unwrap(), None, false, "")
             .unwrap();
         assert_ne!(again.id, r.id);
     }
@@ -896,10 +910,10 @@ mod tests {
     #[test]
     fn clear_can_keep_favorites() {
         let s = mem();
-        s.insert(&ClipItem::from_text("plain").unwrap(), None, false)
+        s.insert(&ClipItem::from_text("plain").unwrap(), None, false, "")
             .unwrap();
         let fav = s
-            .insert(&ClipItem::from_text("keep").unwrap(), None, false)
+            .insert(&ClipItem::from_text("keep").unwrap(), None, false, "")
             .unwrap();
         s.toggle_favorite(&fav.id).unwrap();
         assert_eq!(s.clear(true).unwrap(), 1);
@@ -911,7 +925,7 @@ mod tests {
     #[test]
     fn search_tolerates_fts_operator_chars() {
         let s = mem();
-        s.insert(&ClipItem::from_text("a AND b OR c").unwrap(), None, false)
+        s.insert(&ClipItem::from_text("a AND b OR c").unwrap(), None, false, "")
             .unwrap();
         // Raw FTS operators / quotes must not error out the query.
         assert!(s.search("AND", 100).is_ok());
@@ -928,10 +942,10 @@ mod tests {
     fn hlc_stamps_are_strictly_increasing() {
         let s = mem();
         let a = s
-            .insert(&ClipItem::from_text("1").unwrap(), None, false)
+            .insert(&ClipItem::from_text("1").unwrap(), None, false, "")
             .unwrap();
         let b = s
-            .insert(&ClipItem::from_text("2").unwrap(), None, false)
+            .insert(&ClipItem::from_text("2").unwrap(), None, false, "")
             .unwrap();
         s.toggle_favorite(&a.id).unwrap(); // a third stamp on an existing row
         let mut hlcs: Vec<String> = s
@@ -955,10 +969,10 @@ mod tests {
     #[test]
     fn changes_since_respects_cursor() {
         let s = mem();
-        s.insert(&ClipItem::from_text("old").unwrap(), None, false)
+        s.insert(&ClipItem::from_text("old").unwrap(), None, false, "")
             .unwrap();
         let cursor = s.changes_since(None).unwrap()[0].hlc.clone();
-        s.insert(&ClipItem::from_text("new").unwrap(), None, false)
+        s.insert(&ClipItem::from_text("new").unwrap(), None, false, "")
             .unwrap();
         let after = s.changes_since(Some(&cursor)).unwrap();
         assert_eq!(after.len(), 1);
@@ -969,7 +983,7 @@ mod tests {
     fn merge_lww_newer_remote_wins_older_ignored() {
         let s = mem();
         let r = s
-            .insert(&ClipItem::from_text("hi").unwrap(), None, false)
+            .insert(&ClipItem::from_text("hi").unwrap(), None, false, "")
             .unwrap();
         let mut row = s.changes_since(None).unwrap().pop().unwrap();
 
@@ -994,7 +1008,7 @@ mod tests {
     fn merge_inserts_unseen_remote_row() {
         let s = mem();
         let base = {
-            s.insert(&ClipItem::from_text("local").unwrap(), None, false)
+            s.insert(&ClipItem::from_text("local").unwrap(), None, false, "")
                 .unwrap();
             s.changes_since(None).unwrap().pop().unwrap()
         };
@@ -1081,7 +1095,7 @@ mod tests {
     #[test]
     fn merge_rejects_unknown_envelope_version() {
         let s = mem();
-        s.insert(&ClipItem::from_text("x").unwrap(), None, false)
+        s.insert(&ClipItem::from_text("x").unwrap(), None, false, "")
             .unwrap();
         let mut row = s.changes_since(None).unwrap().pop().unwrap();
         row.v = 99;
