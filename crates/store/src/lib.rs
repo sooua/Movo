@@ -582,9 +582,7 @@ fn migrate(conn: &Connection) -> Result<String> {
         CREATE INDEX IF NOT EXISTS idx_items_active
             ON clipboard_items(is_deleted, is_favorite, updated_at);
         CREATE INDEX IF NOT EXISTS idx_items_hash
-            ON clipboard_items(content_hash, kind);
-        CREATE INDEX IF NOT EXISTS idx_items_hlc
-            ON clipboard_items(hlc);",
+            ON clipboard_items(content_hash, kind);",
     )?;
     // Pre-existing dbs get columns added; duplicate-column errors on fresh dbs
     // are expected and ignored.
@@ -626,6 +624,12 @@ fn migrate(conn: &Connection) -> Result<String> {
         "UPDATE clipboard_items SET hlc = printf('%016x%04x%08x', updated_at, 0, ?1) \
          WHERE hlc = ''",
         params![device_u32(&device_id)],
+    )?;
+    // Index on hlc created here — *after* the ALTER above adds the column, so an
+    // upgraded db (created before sync) doesn't fail on a missing column.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_hlc ON clipboard_items(hlc)",
+        [],
     )?;
     // Full-text index (FTS5, bundled with rusqlite). Standalone table keyed by
     // item_id; soft-deletes are filtered at query time via a JOIN, so rows are
@@ -1007,6 +1011,42 @@ mod tests {
         assert!(list.iter().any(|r| r.id == "remote-device-row"));
         // Content + FTS came across too.
         assert_eq!(s.search("peer", 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrate_upgrades_pre_sync_db() {
+        // A db shaped like phases 1-4 (no hlc / is_sensitive columns, no sync
+        // tables). Reopening through the real migrate must not fail on the
+        // missing `hlc` column when building its index.
+        let path = std::env::temp_dir().join(format!("movo-migtest-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clipboard_items (
+                    id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, kind TEXT NOT NULL,
+                    preview_text TEXT NOT NULL, source_app TEXT,
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    is_deleted INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER);
+                 CREATE TABLE clipboard_content (item_id TEXT PRIMARY KEY, plain_text TEXT, image_png BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clipboard_items (id, content_hash, kind, preview_text, created_at, updated_at) \
+                 VALUES ('x', 'h', 'text', 'hi', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clipboard_content (item_id, plain_text) VALUES ('x', 'hi')",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.list(100).unwrap().len(), 1, "old row survives the upgrade");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
