@@ -9,10 +9,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use movo_clipboard::ClipItem;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// Version tag on the sync envelope ([`SyncRow`]). Bump only on a
+/// wire-incompatible change; [`Store::merge`] rejects unknown versions. The
+/// hedge from the phase-5 design: keeps a future CRDT migration possible.
+pub const SYNC_VERSION: u8 = 1;
 
 /// A history row as sent to the frontend. Blobs (image bytes) are fetched
 /// separately via [`Store::image_png`] so the list stays light.
@@ -31,8 +36,33 @@ pub struct Record {
     pub updated_at: i64,
 }
 
+/// A full row + content as exchanged between devices for sync (phase 5). The
+/// `hlc` field carries the Last-Write-Wins ordering token; everything else is
+/// the plaintext payload the sync layer encrypts before it leaves the device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRow {
+    pub v: u8,
+    pub id: String,
+    pub content_hash: String,
+    pub kind: String,
+    pub preview_text: String,
+    pub plain_text: Option<String>,
+    pub image_png: Option<Vec<u8>>,
+    pub source_app: Option<String>,
+    pub is_favorite: bool,
+    pub is_sensitive: bool,
+    pub is_deleted: bool,
+    pub created_at: i64,
+    pub hlc: String,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Hybrid Logical Clock, advanced on every local mutation. Locked
+    /// independently of `conn`; always lock the clock *before* `conn` (a few
+    /// mutation paths stamp then write) so the order can never cycle.
+    clock: Mutex<Hlc>,
+    device_id: String,
 }
 
 impl Store {
@@ -40,10 +70,41 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        migrate(&conn)?;
+        let device_id = migrate(&conn)?;
+        let device = device_u32(&device_id);
+        // Seed the clock past the newest stamp on disk so it stays monotonic
+        // across restarts (and past wall-clock now for a fresh db).
+        let newest: Option<String> = conn
+            .query_row("SELECT max(hlc) FROM clipboard_items", [], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let disk_wall = newest.as_deref().and_then(parse_wall).unwrap_or(0);
+        let disk_counter = newest
+            .as_deref()
+            .and_then(parse_counter)
+            .filter(|_| disk_wall >= now_ms() as u64)
+            .unwrap_or(0);
+        let clock = Hlc {
+            wall: disk_wall.max(now_ms() as u64),
+            counter: disk_counter,
+            device,
+        };
         Ok(Store {
             conn: Mutex::new(conn),
+            clock: Mutex::new(clock),
+            device_id,
         })
+    }
+
+    /// This device's stable id (persisted in `sync_meta`), used for HLC
+    /// tie-breaking and as the origin of locally-created rows.
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Advance the clock for a local event and return the fresh HLC token.
+    fn stamp(&self) -> String {
+        self.clock.lock().expect("clock mutex poisoned").tick()
     }
 
     /// Insert an item, deduping by (content_hash, kind). If it already exists
@@ -58,6 +119,7 @@ impl Store {
         let hash = item.content_hash();
         let kind = item.kind().as_str();
         let now = now_ms();
+        let hlc = self.stamp();
         let conn = self.conn.lock().expect("store mutex poisoned");
 
         let existing: Option<String> = conn
@@ -71,8 +133,9 @@ impl Store {
 
         if let Some(id) = existing {
             conn.execute(
-                "UPDATE clipboard_items SET updated_at = ?1, last_used_at = ?1 WHERE id = ?2",
-                params![now, id],
+                "UPDATE clipboard_items SET updated_at = ?1, last_used_at = ?1, hlc = ?3 \
+                 WHERE id = ?2",
+                params![now, id, hlc],
             )?;
             return fetch(&conn, &id);
         }
@@ -80,9 +143,9 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO clipboard_items \
-             (id, content_hash, kind, preview_text, source_app, is_sensitive, created_at, updated_at, last_used_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7)",
-            params![id, hash, kind, item.preview(), source_app, is_sensitive, now],
+             (id, content_hash, kind, preview_text, source_app, is_sensitive, created_at, updated_at, last_used_at, hlc) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7, ?8)",
+            params![id, hash, kind, item.preview(), source_app, is_sensitive, now, hlc],
         )?;
         let image = match item {
             ClipItem::Image { png, .. } => Some(png.as_slice()),
@@ -170,21 +233,23 @@ impl Store {
 
     /// Soft-delete a single item.
     pub fn delete(&self, id: &str) -> Result<()> {
+        let hlc = self.stamp();
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
-            "UPDATE clipboard_items SET is_deleted = 1, updated_at = ?2 WHERE id = ?1",
-            params![id, now_ms()],
+            "UPDATE clipboard_items SET is_deleted = 1, updated_at = ?2, hlc = ?3 WHERE id = ?1",
+            params![id, now_ms(), hlc],
         )?;
         Ok(())
     }
 
     /// Toggle favorite flag; returns the new value.
     pub fn toggle_favorite(&self, id: &str) -> Result<bool> {
+        let hlc = self.stamp();
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
             "UPDATE clipboard_items \
-             SET is_favorite = 1 - is_favorite, updated_at = ?2 WHERE id = ?1",
-            params![id, now_ms()],
+             SET is_favorite = 1 - is_favorite, updated_at = ?2, hlc = ?3 WHERE id = ?1",
+            params![id, now_ms(), hlc],
         )?;
         let fav: bool = conn.query_row(
             "SELECT is_favorite FROM clipboard_items WHERE id = ?1",
@@ -243,6 +308,114 @@ impl Store {
         let ids = collect_ids(&conn, sql, params![])?;
         hard_delete(&conn, &ids)
     }
+
+    /// Every row whose HLC is strictly greater than `cursor` (all rows when
+    /// `None`), oldest-first, as [`SyncRow`] envelopes ready for the sync layer
+    /// to encrypt and push. Includes soft-deleted tombstones so removals
+    /// propagate.
+    pub fn changes_since(&self, cursor: Option<&str>) -> Result<Vec<SyncRow>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let cur = cursor.unwrap_or("");
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, c.image_png, \
+                    i.source_app, i.is_favorite, i.is_sensitive, i.is_deleted, i.created_at, i.hlc \
+             FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
+             WHERE i.hlc > ?1 ORDER BY i.hlc ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![cur], |r| {
+                Ok(SyncRow {
+                    v: SYNC_VERSION,
+                    id: r.get(0)?,
+                    content_hash: r.get(1)?,
+                    kind: r.get(2)?,
+                    preview_text: r.get(3)?,
+                    plain_text: r.get(4)?,
+                    image_png: r.get(5)?,
+                    source_app: r.get(6)?,
+                    is_favorite: r.get(7)?,
+                    is_sensitive: r.get(8)?,
+                    is_deleted: r.get(9)?,
+                    created_at: r.get(10)?,
+                    hlc: r.get(11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Merge a remote [`SyncRow`] with Last-Write-Wins by HLC. A row we have not
+    /// seen is inserted whole; a row we already hold is overwritten only when
+    /// the remote HLC is strictly greater (favorite/delete state + hlc).
+    /// Returns whether local state changed.
+    ///
+    /// ponytail: cross-device content dedup is intentionally skipped — ids are
+    /// per-device, so the same text copied on two devices yields two rows. Add
+    /// content-hash coalescing here only if duplicates prove annoying.
+    pub fn merge(&self, row: &SyncRow) -> Result<bool> {
+        if row.v != SYNC_VERSION {
+            bail!("unsupported sync envelope version {}", row.v);
+        }
+        // Keep the local clock at or ahead of anything we observe from a peer.
+        if let Some(w) = parse_wall(&row.hlc) {
+            self.clock.lock().expect("clock mutex poisoned").observe(w);
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let local: Option<String> = conn
+            .query_row(
+                "SELECT hlc FROM clipboard_items WHERE id = ?1",
+                params![row.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match local {
+            Some(local_hlc) if local_hlc >= row.hlc => Ok(false),
+            Some(_) => {
+                let updated = parse_wall(&row.hlc).unwrap_or(0) as i64;
+                conn.execute(
+                    "UPDATE clipboard_items \
+                     SET is_favorite = ?2, is_deleted = ?3, updated_at = ?4, hlc = ?5 \
+                     WHERE id = ?1",
+                    params![row.id, row.is_favorite, row.is_deleted, updated, row.hlc],
+                )?;
+                Ok(true)
+            }
+            None => {
+                let created = row.created_at;
+                conn.execute(
+                    "INSERT INTO clipboard_items \
+                     (id, content_hash, kind, preview_text, source_app, is_favorite, \
+                      is_sensitive, is_deleted, created_at, updated_at, hlc) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+                    params![
+                        row.id,
+                        row.content_hash,
+                        row.kind,
+                        row.preview_text,
+                        row.source_app,
+                        row.is_favorite,
+                        row.is_sensitive,
+                        row.is_deleted,
+                        created,
+                        row.hlc,
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO clipboard_content (item_id, plain_text, image_png) \
+                     VALUES (?1, ?2, ?3)",
+                    params![row.id, row.plain_text, row.image_png],
+                )?;
+                conn.execute(
+                    "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
+                    params![
+                        row.id,
+                        fts_body(row.preview_text.clone(), row.plain_text.as_deref())
+                    ],
+                )?;
+                Ok(true)
+            }
+        }
+    }
 }
 
 /// Collect the `id` column of a query into a Vec.
@@ -270,7 +443,9 @@ fn hard_delete(conn: &Connection, ids: &[String]) -> Result<usize> {
     Ok(removed)
 }
 
-fn migrate(conn: &Connection) -> Result<()> {
+/// Runs schema setup and returns this device's stable id (created on first
+/// open, persisted in `sync_meta`).
+fn migrate(conn: &Connection) -> Result<String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS clipboard_items (
             id            TEXT PRIMARY KEY,
@@ -283,7 +458,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             is_deleted    INTEGER NOT NULL DEFAULT 0,
             created_at    INTEGER NOT NULL,
             updated_at    INTEGER NOT NULL,
-            last_used_at  INTEGER
+            last_used_at  INTEGER,
+            hlc           TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS clipboard_content (
             item_id    TEXT PRIMARY KEY,
@@ -291,17 +467,53 @@ fn migrate(conn: &Connection) -> Result<()> {
             image_png  BLOB,
             FOREIGN KEY(item_id) REFERENCES clipboard_items(id) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS sync_meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_items_active
             ON clipboard_items(is_deleted, is_favorite, updated_at);
         CREATE INDEX IF NOT EXISTS idx_items_hash
-            ON clipboard_items(content_hash, kind);",
+            ON clipboard_items(content_hash, kind);
+        CREATE INDEX IF NOT EXISTS idx_items_hlc
+            ON clipboard_items(hlc);",
     )?;
-    // Pre-existing dbs (created before is_sensitive existed) get the column
-    // added; duplicate-column error on fresh dbs is expected and ignored.
+    // Pre-existing dbs get columns added; duplicate-column errors on fresh dbs
+    // are expected and ignored.
     let _ = conn.execute(
         "ALTER TABLE clipboard_items ADD COLUMN is_sensitive INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    let _ = conn.execute(
+        "ALTER TABLE clipboard_items ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // Stable device id: create once, reuse forever.
+    let device_id: String = match conn
+        .query_row(
+            "SELECT value FROM sync_meta WHERE key = 'device_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        Some(id) => id,
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO sync_meta (key, value) VALUES ('device_id', ?1)",
+                params![id],
+            )?;
+            id
+        }
+    };
+    // Backfill an HLC token for rows predating sync (derived from updated_at so
+    // ordering stays sane). counter=0, this device as origin.
+    conn.execute(
+        "UPDATE clipboard_items SET hlc = printf('%016x%04x%08x', updated_at, 0, ?1) \
+         WHERE hlc = ''",
+        params![device_u32(&device_id)],
+    )?;
     // Full-text index (FTS5, bundled with rusqlite). Standalone table keyed by
     // item_id; soft-deletes are filtered at query time via a JOIN, so rows are
     // never removed here. Backfill runs once when the index is empty (covers
@@ -319,7 +531,66 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    Ok(())
+    Ok(device_id)
+}
+
+/// Hybrid Logical Clock. Emits a lexicographically-sortable hex token
+/// `wall(16) || counter(4) || device(8)`, so plain string comparison is the
+/// causal LWW order (wall time, then tie-break by counter, then by device).
+///
+/// ponytail: hand-rolled ~30 lines — HLC is a small, well-understood clock, not
+/// crypto. Swap for the `uhlc` crate if NTP-drift bounding ever needs hardening.
+struct Hlc {
+    wall: u64,
+    counter: u16,
+    device: u32,
+}
+
+impl Hlc {
+    fn token(&self) -> String {
+        format!("{:016x}{:04x}{:08x}", self.wall, self.counter, self.device)
+    }
+
+    /// Advance for a local event and return the fresh token. Same-millisecond
+    /// events bump the counter so tokens stay strictly increasing.
+    fn tick(&mut self) -> String {
+        let now = now_ms() as u64;
+        if now > self.wall {
+            self.wall = now;
+            self.counter = 0;
+        } else {
+            self.counter = self.counter.wrapping_add(1);
+        }
+        self.token()
+    }
+
+    /// Keep the local clock at or ahead of a wall time observed from a peer.
+    fn observe(&mut self, remote_wall: u64) {
+        if remote_wall > self.wall {
+            self.wall = remote_wall;
+            self.counter = 0;
+        }
+    }
+}
+
+/// First 16 hex chars of an HLC token → its wall-clock millis.
+fn parse_wall(token: &str) -> Option<u64> {
+    u64::from_str_radix(token.get(0..16)?, 16).ok()
+}
+
+/// Chars 16..20 of an HLC token → its counter.
+fn parse_counter(token: &str) -> Option<u16> {
+    u16::from_str_radix(token.get(16..20)?, 16).ok()
+}
+
+/// A deterministic 32-bit discriminator from the device uuid, used as the HLC
+/// tie-break suffix.
+fn device_u32(device_id: &str) -> u32 {
+    let hex: String = device_id
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    u32::from_str_radix(hex.get(0..8).unwrap_or("0"), 16).unwrap_or(0)
 }
 
 /// Text indexed for one item: preview plus its text payload (if any).
@@ -515,5 +786,110 @@ mod tests {
         // Raw FTS operators / quotes must not error out the query.
         assert!(s.search("AND", 100).is_ok());
         assert!(s.search("\"(NEAR", 100).is_ok());
+    }
+
+    /// A token that sorts above (or below) anything a live clock emits, for
+    /// deterministic LWW tests.
+    fn tok(wall: u64) -> String {
+        format!("{:016x}{:04x}{:08x}", wall, 0u16, 0u32)
+    }
+
+    #[test]
+    fn hlc_stamps_are_strictly_increasing() {
+        let s = mem();
+        let a = s
+            .insert(&ClipItem::from_text("1").unwrap(), None, false)
+            .unwrap();
+        let b = s
+            .insert(&ClipItem::from_text("2").unwrap(), None, false)
+            .unwrap();
+        s.toggle_favorite(&a.id).unwrap(); // a third stamp on an existing row
+        let mut hlcs: Vec<String> = s
+            .changes_since(None)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.hlc)
+            .collect();
+        let sorted = {
+            let mut v = hlcs.clone();
+            v.sort();
+            v
+        };
+        // changes_since already sorts ascending; all stamps must be distinct.
+        assert_eq!(hlcs, sorted);
+        hlcs.dedup();
+        assert_eq!(hlcs.len(), 2, "one stamp per row, all unique");
+        assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn changes_since_respects_cursor() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("old").unwrap(), None, false)
+            .unwrap();
+        let cursor = s.changes_since(None).unwrap()[0].hlc.clone();
+        s.insert(&ClipItem::from_text("new").unwrap(), None, false)
+            .unwrap();
+        let after = s.changes_since(Some(&cursor)).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].preview_text, "new");
+    }
+
+    #[test]
+    fn merge_lww_newer_remote_wins_older_ignored() {
+        let s = mem();
+        let r = s
+            .insert(&ClipItem::from_text("hi").unwrap(), None, false)
+            .unwrap();
+        let mut row = s.changes_since(None).unwrap().pop().unwrap();
+
+        // Remote favorite with a clearly-newer HLC → applied.
+        row.is_favorite = true;
+        row.hlc = tok(u64::MAX);
+        assert!(s.merge(&row).unwrap());
+        assert!(s.list(100).unwrap()[0].is_favorite);
+
+        // Same remote re-sent (equal HLC) → no-op.
+        assert!(!s.merge(&row).unwrap());
+
+        // Older remote trying to un-favorite → ignored.
+        row.is_favorite = false;
+        row.hlc = tok(0);
+        assert!(!s.merge(&row).unwrap());
+        assert!(s.list(100).unwrap()[0].is_favorite, "stale write lost");
+        assert_eq!(r.id, s.list(100).unwrap()[0].id);
+    }
+
+    #[test]
+    fn merge_inserts_unseen_remote_row() {
+        let s = mem();
+        let base = {
+            s.insert(&ClipItem::from_text("local").unwrap(), None, false)
+                .unwrap();
+            s.changes_since(None).unwrap().pop().unwrap()
+        };
+        let remote = SyncRow {
+            id: "remote-device-row".into(),
+            preview_text: "from peer".into(),
+            plain_text: Some("from peer".into()),
+            hlc: tok(u64::MAX),
+            ..base
+        };
+        assert!(s.merge(&remote).unwrap());
+        let list = s.list(100).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|r| r.id == "remote-device-row"));
+        // Content + FTS came across too.
+        assert_eq!(s.search("peer", 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn merge_rejects_unknown_envelope_version() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("x").unwrap(), None, false)
+            .unwrap();
+        let mut row = s.changes_since(None).unwrap().pop().unwrap();
+        row.v = 99;
+        assert!(s.merge(&row).is_err());
     }
 }
