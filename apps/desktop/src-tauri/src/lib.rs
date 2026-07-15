@@ -22,6 +22,10 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 /// (clipboard managers, IME) that grab common chords, so a single fixed hotkey
 /// isn't reliable. `CmdOrCtrl`/modifiers are parsed per-OS. A global shortcut
 /// pre-empts the focused app. User-configurable hotkey comes with settings.
+/// How often the background loop dials each paired device on the LAN.
+/// ponytail: fixed 20s poll; make configurable if it ever feels laggy or chatty.
+const SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+
 const HOTKEY_CANDIDATES: &[&str] = &[
     "CommandOrControl+Alt+H",
     "CommandOrControl+Alt+Z",
@@ -272,6 +276,45 @@ pub fn run() {
             // Phase-5 pairing state: durable device identity + founding group
             // key (created on first run). Commands use it to add/revoke devices.
             app.manage(pairing::SyncState::init(store.clone())?);
+
+            // Bring up the sync node and a LAN auto-dial loop: every interval,
+            // sync with each allowlisted peer (mDNS resolves its address). The
+            // group key is shared with the node, so pairing/revocation apply live.
+            {
+                let sync_state = app.state::<pairing::SyncState>();
+                let sk = sync_state.iroh_secret();
+                let group = sync_state.group_handle();
+                let sync_store = store.clone();
+                tauri::async_runtime::spawn(async move {
+                    let node = match movo_sync::SyncNode::spawn_from_bytes(
+                        sk,
+                        sync_store.clone(),
+                        group,
+                    )
+                    .await
+                    {
+                        Ok(n) => n,
+                        Err(e) => {
+                            eprintln!("[movo] sync node failed to start: {e:#}");
+                            return;
+                        }
+                    };
+                    eprintln!("[movo] sync node up: {}", node.endpoint_id());
+                    loop {
+                        for d in sync_store.list_devices().unwrap_or_default() {
+                            if d.endpoint_id.is_empty() {
+                                continue;
+                            }
+                            if let Err(e) = node.sync_peer(&d.endpoint_id).await {
+                                // Peer offline / unreachable is normal on a LAN;
+                                // log and try again next round.
+                                eprintln!("[movo] sync with {} failed: {e:#}", d.name);
+                            }
+                        }
+                        tokio::time::sleep(SYNC_INTERVAL).await;
+                    }
+                });
+            }
 
             // Enforce retention once at startup (catches items that aged out
             // while the app was closed).

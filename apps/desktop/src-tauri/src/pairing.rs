@@ -1,41 +1,48 @@
-//! Phase 5, step 4 — device pairing + allowlist wiring for the Tauri shell.
+//! Phase 5 — device pairing, allowlist, and sync-identity state for the Tauri
+//! shell.
 //!
-//! Holds this device's durable age identity, name, and (in `sync_meta`) the
-//! shared group key + epoch. Exposes commands to show a pairing code (host),
-//! join with a code (guest), list the allowlist, and revoke a device — revoking
-//! rotates the group key so the removed device can no longer read new data.
+//! Holds this device's durable age identity (group-key wrapping), durable iroh
+//! secret (transport / node id), name, and — in `sync_meta` — the shared group
+//! key + epoch. The group key lives behind an `Arc<Mutex<..>>` shared with the
+//! running [`movo_sync::SyncNode`], so pairing (adopt) and revocation (rotate)
+//! take effect on the live node immediately.
 //!
-//! The pairing handshake itself (SPAKE2 over iroh QUIC) lives in `movo-sync`;
-//! distributing a rotated key to the *remaining* devices over the live sync
-//! channel is step 5.
+//! Commands: show a pairing code (host), join with a code (guest), list the
+//! allowlist, and revoke a device — revoking rotates the group key so the
+//! removed device can no longer read data sealed afterwards.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use movo_crypto::{DeviceIdentity, GroupKey};
 use movo_store::{DeviceRow, Store};
-use movo_sync::{join, HostGrant, JoinerHello, PairingHost};
+use movo_sync::{endpoint_id_of, join, HostGrant, JoinerHello, PairingHost, PeerInfo};
 use serde::Serialize;
 use tauri::{Emitter, State};
 
 const KEY_IDENTITY: &str = "device_identity";
+const KEY_IROH: &str = "iroh_secret";
 const KEY_NAME: &str = "device_name";
 const KEY_GROUP: &str = "group_key";
 const KEY_EPOCH: &str = "epoch";
 
-/// This device's pairing identity + a handle to the store. Managed as Tauri
-/// state. The group key and epoch are read from `sync_meta` on demand so the
-/// (future) background sync loop and these commands share one source of truth.
+/// This device's pairing + sync identity, managed as Tauri state.
 pub struct SyncState {
     store: Arc<Store>,
     identity: DeviceIdentity,
     name: String,
+    /// Durable iroh secret key (32 bytes); the node binds it and peers dial its
+    /// derived node id.
+    iroh_sk: [u8; 32],
+    endpoint_id: String,
+    /// Live group key, shared with the running [`movo_sync::SyncNode`].
+    group: Arc<Mutex<GroupKey>>,
 }
 
 impl SyncState {
-    /// Load-or-create the durable device identity, name, and founding group key.
-    /// A fresh install becomes its own group of one; pairing joins another.
+    /// Load-or-create every durable identity + the founding group key. A fresh
+    /// install becomes its own group of one; pairing joins another's group.
     pub fn init(store: Arc<Store>) -> Result<Self> {
         let identity = match store.meta_get(KEY_IDENTITY)? {
             Some(s) => DeviceIdentity::from_secret_string(&s)?,
@@ -43,6 +50,14 @@ impl SyncState {
                 let id = DeviceIdentity::generate();
                 store.meta_set(KEY_IDENTITY, &id.to_secret_string())?;
                 id
+            }
+        };
+        let iroh_sk = match store.meta_get(KEY_IROH)? {
+            Some(s) => decode_sk(&s)?,
+            None => {
+                let sk = random_sk();
+                store.meta_set(KEY_IROH, &b64_encode(&sk))?;
+                sk
             }
         };
         let name = match store.meta_get(KEY_NAME)? {
@@ -53,19 +68,48 @@ impl SyncState {
                 n
             }
         };
-        if store.meta_get(KEY_GROUP)?.is_none() {
-            save_group_key(&store, &GroupKey::generate())?;
-            store.meta_set(KEY_EPOCH, "0")?;
-        }
+        let group = match store.meta_get(KEY_GROUP)? {
+            Some(b64) => GroupKey::from_bytes(decode_sk(&b64)?),
+            None => {
+                let k = GroupKey::generate();
+                save_group_key(&store, &k)?;
+                store.meta_set(KEY_EPOCH, "0")?;
+                k
+            }
+        };
+        let endpoint_id = endpoint_id_of(&iroh_sk);
         Ok(SyncState {
             store,
             identity,
             name,
+            iroh_sk,
+            endpoint_id,
+            group: Arc::new(Mutex::new(group)),
         })
+    }
+
+    /// The durable iroh secret, for [`movo_sync::SyncNode::spawn`].
+    pub fn iroh_secret(&self) -> [u8; 32] {
+        self.iroh_sk
+    }
+
+    /// The shared group-key handle to pass into the sync node.
+    pub fn group_handle(&self) -> Arc<Mutex<GroupKey>> {
+        self.group.clone()
+    }
+
+    pub fn store(&self) -> Arc<Store> {
+        self.store.clone()
     }
 
     fn my_recipient(&self) -> String {
         self.identity.recipient().to_string()
+    }
+
+    /// Update the live group key + persist it. Shared with the node via the Arc.
+    fn set_group(&self, key: GroupKey) -> Result<()> {
+        *self.group.lock().expect("group key poisoned") = key.clone();
+        save_group_key(&self.store, &key)
     }
 }
 
@@ -118,7 +162,7 @@ pub async fn pairing_start(
     tauri::async_runtime::spawn(async move {
         match host.accept(grant).await {
             Ok(hello) => {
-                if let Err(e) = store.add_device(&hello.recipient, &hello.name) {
+                if let Err(e) = store.add_device(&hello.recipient, &hello.name, &hello.endpoint_id) {
                     let _ = app.emit("pairing-failed", format!("save device failed: {e}"));
                 } else {
                     let _ = app.emit("device-paired", hello.name);
@@ -143,6 +187,7 @@ pub async fn pairing_join(
     let hello = JoinerHello {
         recipient: state.my_recipient(),
         name: state.name.clone(),
+        endpoint_id: state.endpoint_id.clone(),
     };
     let grant = join(&token, &code, hello)
         .await
@@ -151,15 +196,19 @@ pub async fn pairing_join(
 }
 
 /// Revoke a device: drop it from the allowlist and rotate the group key so it
-/// can no longer decrypt anything sealed afterwards. Bumps the epoch. (Handing
-/// the rotated key to the *remaining* devices happens over sync in step 5.)
+/// can no longer decrypt anything sealed afterwards. Bumps the epoch.
+///
+/// ponytail: handing the rotated key to the *remaining* devices over live sync
+/// is not done yet — after a revoke, survivors need a re-pair until that lands.
 #[tauri::command]
 pub fn remove_device(recipient: String, state: State<SyncState>) -> Result<(), String> {
     state
         .store
         .remove_device(&recipient)
         .map_err(|e| e.to_string())?;
-    save_group_key(&state.store, &GroupKey::generate()).map_err(|e| e.to_string())?;
+    state
+        .set_group(GroupKey::generate())
+        .map_err(|e| e.to_string())?;
     let next = get_epoch(&state.store).map_err(|e| e.to_string())? + 1;
     state
         .store
@@ -168,10 +217,18 @@ pub fn remove_device(recipient: String, state: State<SyncState>) -> Result<(), S
 }
 
 fn build_grant(state: &SyncState) -> Result<HostGrant> {
-    let key = load_group_key(&state.store)?;
-    let mut roster = vec![(state.name.clone(), state.my_recipient())];
+    let key = state.group.lock().expect("group key poisoned").clone();
+    let mut roster = vec![PeerInfo {
+        name: state.name.clone(),
+        recipient: state.my_recipient(),
+        endpoint_id: state.endpoint_id.clone(),
+    }];
     for d in state.store.list_devices()? {
-        roster.push((d.name, d.recipient));
+        roster.push(PeerInfo {
+            name: d.name,
+            recipient: d.recipient,
+            endpoint_id: d.endpoint_id,
+        });
     }
     Ok(HostGrant {
         group_key: *key.as_bytes(),
@@ -181,32 +238,19 @@ fn build_grant(state: &SyncState) -> Result<HostGrant> {
 }
 
 fn adopt_grant(state: &SyncState, grant: HostGrant) -> Result<()> {
-    save_group_key(&state.store, &GroupKey::from_bytes(grant.group_key))?;
+    state.set_group(GroupKey::from_bytes(grant.group_key))?;
     state.store.meta_set(KEY_EPOCH, &grant.epoch.to_string())?;
     let me = state.my_recipient();
-    for (name, recipient) in grant.roster {
-        if recipient != me {
-            state.store.add_device(&recipient, &name)?;
+    for p in grant.roster {
+        if p.recipient != me {
+            state.store.add_device(&p.recipient, &p.name, &p.endpoint_id)?;
         }
     }
     Ok(())
 }
 
-fn load_group_key(store: &Store) -> Result<GroupKey> {
-    let b64 = store
-        .meta_get(KEY_GROUP)?
-        .ok_or_else(|| anyhow!("no group key set"))?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
-    let arr: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("stored group key has wrong length"))?;
-    Ok(GroupKey::from_bytes(arr))
-}
-
 fn save_group_key(store: &Store, key: &GroupKey) -> Result<()> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(key.as_bytes());
-    store.meta_set(KEY_GROUP, &b64)
+    store.meta_set(KEY_GROUP, &b64_encode(key.as_bytes()))
 }
 
 fn get_epoch(store: &Store) -> Result<u64> {
@@ -214,6 +258,24 @@ fn get_epoch(store: &Store) -> Result<u64> {
         .meta_get(KEY_EPOCH)?
         .and_then(|s| s.parse().ok())
         .unwrap_or(0))
+}
+
+fn b64_encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn decode_sk(b64: &str) -> Result<[u8; 32]> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+    bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("stored 32-byte key has wrong length"))
+}
+
+fn random_sk() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    getrandom::getrandom(&mut b).expect("OS RNG unavailable");
+    b
 }
 
 /// A 6-digit numeric pairing code from the OS CSPRNG. SPAKE2 permits only one

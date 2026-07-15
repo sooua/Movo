@@ -17,7 +17,7 @@
 //! primitives only. mDNS discovery + a periodic auto-dial loop land in step 5.
 
 pub mod pairing;
-pub use pairing::{join, HostGrant, JoinerHello, PairingHost};
+pub use pairing::{join, HostGrant, JoinerHello, PairingHost, PeerInfo};
 
 use std::{
     collections::HashMap,
@@ -47,21 +47,28 @@ const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
 pub struct SyncNode {
     endpoint: Endpoint,
     store: Arc<Store>,
-    group_key: GroupKey,
-    /// Per-peer watermark: the highest HLC we have merged *from* that peer. Used
-    /// as the `changes_since` cursor for what we push *to* it — safe because all
+    /// Shared with the owning app: pairing (adopt) and revocation (rotate) swap
+    /// the key here and the running node picks it up on the next exchange.
+    group_key: Arc<Mutex<GroupKey>>,
+    /// Per-peer watermark cache: the highest HLC we have merged *from* that peer.
+    /// Backed by `sync_meta` (`cursor:<peer>`) so it survives restarts. Used as
+    /// the `changes_since` cursor for what we push *to* it — safe because all
     /// rows (local + merged) share one global HLC order.
     ///
     /// ponytail: single watermark, so we re-push our local backlog until the peer
-    /// echoes something newer. Correct (merge is idempotent), just chatty; add a
-    /// separate "last-sent" cursor in step 5 if LAN bandwidth ever matters.
+    /// echoes something newer. Correct (merge is idempotent), just chatty.
     recv_cursor: Arc<Mutex<HashMap<EndpointId, String>>>,
 }
 
 impl SyncNode {
-    /// Bind an iroh endpoint on `sk` and start the background accept loop.
-    /// `store` and `group_key` are shared with every peer exchange.
-    pub async fn spawn(sk: SecretKey, store: Arc<Store>, group_key: GroupKey) -> Result<Self> {
+    /// Bind an iroh endpoint on `sk`, enable LAN mDNS discovery, and start the
+    /// background accept loop. `store` and `group_key` are shared with every peer
+    /// exchange; the key is behind a mutex so the app can rotate it live.
+    pub async fn spawn(
+        sk: SecretKey,
+        store: Arc<Store>,
+        group_key: Arc<Mutex<GroupKey>>,
+    ) -> Result<Self> {
         // RelayMode::Disabled: LAN-only, no third-party relay (phase-5 decision).
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(sk)
@@ -69,6 +76,16 @@ impl SyncNode {
             .relay_mode(RelayMode::Disabled)
             .bind()
             .await?;
+        // mDNS local-network address lookup: publishes our node id ↔ address and
+        // resolves peers' node ids, so we can dial by id alone on the LAN.
+        match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(endpoint.id()) {
+            Ok(mdns) => {
+                if let Ok(services) = endpoint.address_lookup() {
+                    services.add(mdns);
+                }
+            }
+            Err(e) => eprintln!("movo-sync: mDNS unavailable, falling back to explicit addrs: {e:#}"),
+        }
         let node = SyncNode {
             endpoint,
             store,
@@ -84,10 +101,39 @@ impl SyncNode {
         Ok(node)
     }
 
-    /// This node's dialable address, exchanged out-of-band during pairing
-    /// (step 4). Includes whatever direct/relay paths iroh has discovered.
+    /// [`spawn`](Self::spawn) from a raw 32-byte secret — lets the app bring up a
+    /// node without depending on `iroh` types directly.
+    pub async fn spawn_from_bytes(
+        sk: [u8; 32],
+        store: Arc<Store>,
+        group_key: Arc<Mutex<GroupKey>>,
+    ) -> Result<Self> {
+        Self::spawn(SecretKey::from_bytes(&sk), store, group_key).await
+    }
+
+    /// This node's dialable address (includes discovered direct/relay paths).
     pub fn endpoint_addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    /// This node's durable iroh node id, as a string — exchanged during pairing
+    /// so peers can dial us by id via mDNS.
+    pub fn endpoint_id(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    /// Dial a peer by its durable node id string and run one exchange. mDNS
+    /// resolves the address; a peer that isn't currently reachable errors and is
+    /// skipped by the caller's loop.
+    pub async fn sync_peer(&self, endpoint_id: &str) -> Result<()> {
+        let id: EndpointId = endpoint_id
+            .parse()
+            .map_err(|e| anyhow::anyhow!("bad endpoint id {endpoint_id:?}: {e}"))?;
+        self.sync_with(EndpointAddr::new(id)).await
+    }
+
+    fn group_key(&self) -> GroupKey {
+        self.group_key.lock().expect("group_key poisoned").clone()
     }
 
     /// Accept loop: one spawned handler per incoming connection. Normally driven
@@ -152,11 +198,12 @@ impl SyncNode {
     /// `bincode(Vec<sealed row>)` for every local row with `hlc > cursor`.
     fn encode_changes(&self, cursor: Option<&str>) -> Result<Vec<u8>> {
         let rows = self.store.changes_since(cursor)?;
+        let key = self.group_key();
         let sealed = rows
             .iter()
             .map(|row| {
                 let raw = bincode::serialize(row)?;
-                self.group_key.seal(&raw, ALPN)
+                key.seal(&raw, ALPN)
             })
             .collect::<Result<Vec<Vec<u8>>>>()?;
         Ok(bincode::serialize(&sealed)?)
@@ -166,10 +213,10 @@ impl SyncNode {
     /// (for the peer watermark). A single unreadable row is skipped, not fatal.
     fn merge_payload(&self, buf: &[u8]) -> Result<Option<String>> {
         let sealed: Vec<Vec<u8>> = bincode::deserialize(buf)?;
+        let key = self.group_key();
         let mut newest: Option<String> = None;
         for item in sealed {
-            let row = match self
-                .group_key
+            let row = match key
                 .open(&item, ALPN)
                 .and_then(|raw| Ok(bincode::deserialize::<SyncRow>(&raw)?))
             {
@@ -193,11 +240,24 @@ impl SyncNode {
     }
 
     fn cursor_for(&self, peer: &EndpointId) -> Option<String> {
-        self.recv_cursor
+        if let Some(c) = self
+            .recv_cursor
             .lock()
             .expect("recv_cursor poisoned")
             .get(peer)
             .cloned()
+        {
+            return Some(c);
+        }
+        // Cold cache (e.g. just after restart): fall back to the persisted value.
+        let persisted = self.store.meta_get(&cursor_key(peer)).ok().flatten();
+        if let Some(c) = &persisted {
+            self.recv_cursor
+                .lock()
+                .expect("recv_cursor poisoned")
+                .insert(*peer, c.clone());
+        }
+        persisted
     }
 
     fn advance_cursor(&self, peer: EndpointId, newest: Option<String>) {
@@ -205,9 +265,23 @@ impl SyncNode {
         let mut cursors = self.recv_cursor.lock().expect("recv_cursor poisoned");
         let slot = cursors.entry(peer).or_default();
         if newest > *slot {
-            *slot = newest;
+            *slot = newest.clone();
+            drop(cursors);
+            // Persist so a restart doesn't re-pull the whole backlog.
+            let _ = self.store.meta_set(&cursor_key(&peer), &newest);
         }
     }
+}
+
+/// `sync_meta` key holding the receive watermark for a given peer.
+fn cursor_key(peer: &EndpointId) -> String {
+    format!("cursor:{peer}")
+}
+
+/// Durable iroh node id string for a 32-byte secret key — the id peers dial via
+/// mDNS. Lets the app derive its own id without spawning the node first.
+pub fn endpoint_id_of(sk_bytes: &[u8; 32]) -> String {
+    SecretKey::from_bytes(sk_bytes).public().to_string()
 }
 
 #[cfg(test)]
@@ -229,9 +303,13 @@ mod tests {
 
     async fn node(gk: &GroupKey) -> (SyncNode, Arc<Store>) {
         let store = Arc::new(Store::open(":memory:").unwrap());
-        let node = SyncNode::spawn(new_sk(), store.clone(), gk.clone())
-            .await
-            .unwrap();
+        let node = SyncNode::spawn(
+            new_sk(),
+            store.clone(),
+            Arc::new(Mutex::new(gk.clone())),
+        )
+        .await
+        .unwrap();
         (node, store)
     }
 
@@ -316,6 +394,22 @@ mod tests {
         assert!(
             !b_store.list(100).unwrap()[0].is_favorite,
             "newer write wins on B"
+        );
+    }
+
+    #[tokio::test]
+    async fn recv_cursor_persists_to_store() {
+        let gk = GroupKey::generate();
+        let (a, a_store) = node(&gk).await;
+        let (b, b_store) = node(&gk).await;
+
+        b_store.insert(&text("from b"), None, false).unwrap();
+        sync(&a, &b).await; // a pulls b's row → advances + persists cursor for b
+
+        let key = format!("cursor:{}", b.endpoint_id());
+        assert!(
+            a_store.meta_get(&key).unwrap().is_some(),
+            "watermark for the peer is persisted for restart resume"
         );
     }
 

@@ -19,6 +19,12 @@ use serde::{Deserialize, Serialize};
 /// hedge from the phase-5 design: keeps a future CRDT migration possible.
 pub const SYNC_VERSION: u8 = 1;
 
+/// Grace window before a soft-deleted tombstone is eligible for hard-delete in
+/// [`Store::prune`]. Keeps deletions around long enough to sync to peers that
+/// were offline. ponytail: fixed 7 days; if a device is offline longer, a
+/// deleted item may resurrect from it — bump this or track per-peer sync state.
+pub const TOMBSTONE_GRACE_MS: i64 = 7 * 86_400_000;
+
 /// A history row as sent to the frontend. Blobs (image bytes) are fetched
 /// separately via [`Store::image_png`] so the list stays light.
 #[derive(Debug, Clone, Serialize)]
@@ -36,13 +42,14 @@ pub struct Record {
     pub updated_at: i64,
 }
 
-/// A paired device on the allowlist (phase 5, step 4). `recipient` is the
-/// device's age X25519 public key (`age1…`) that the group key is wrapped to;
-/// `name` is a human label shown in the settings UI.
+/// A paired device on the allowlist (phase 5). `recipient` is the device's age
+/// X25519 public key (`age1…`) that the group key is wrapped to; `endpoint_id`
+/// is its durable iroh node id (dialed for sync); `name` is a UI label.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceRow {
     pub recipient: String,
     pub name: String,
+    pub endpoint_id: String,
     pub added_at: i64,
 }
 
@@ -274,15 +281,19 @@ impl Store {
     /// against `max_items`. Returns the number of rows removed. Cheap to call
     /// after every insert: no-ops when nothing exceeds the limits.
     ///
-    /// Removed: all soft-deleted tombstones (the local MVP has no sync yet, so
-    /// nothing needs them); non-favorite items older than `retention_days`; and
-    /// non-favorite items beyond the newest `max_items`.
+    /// Removed: soft-deleted tombstones older than [`TOMBSTONE_GRACE_MS`] (recent
+    /// ones are kept so a deletion still propagates to peers that haven't synced
+    /// yet); non-favorite items older than `retention_days`; and non-favorite
+    /// items beyond the newest `max_items`.
     pub fn prune(&self, max_items: Option<u32>, retention_days: Option<u32>) -> Result<usize> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        // Keep fresh tombstones: hard-deleting one before every device has seen
+        // it lets a peer that still holds the row resurrect it on next sync.
+        let tombstone_cutoff = now_ms() - TOMBSTONE_GRACE_MS;
         let mut ids = collect_ids(
             &conn,
-            "SELECT id FROM clipboard_items WHERE is_deleted = 1",
-            params![],
+            "SELECT id FROM clipboard_items WHERE is_deleted = 1 AND updated_at < ?1",
+            params![tombstone_cutoff],
         )?;
         if let Some(days) = retention_days {
             let cutoff = now_ms() - (days as i64) * 86_400_000;
@@ -453,14 +464,15 @@ impl Store {
         Ok(())
     }
 
-    /// Add (or rename) a device on the allowlist. Keyed by its `recipient`
-    /// public key, so re-pairing the same device just refreshes its label.
-    pub fn add_device(&self, recipient: &str, name: &str) -> Result<()> {
+    /// Add (or refresh) a device on the allowlist. Keyed by its `recipient`
+    /// public key, so re-pairing the same device just updates its label and
+    /// iroh node id.
+    pub fn add_device(&self, recipient: &str, name: &str, endpoint_id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
-            "INSERT INTO devices (recipient, name, added_at) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(recipient) DO UPDATE SET name = ?2",
-            params![recipient, name, now_ms()],
+            "INSERT INTO devices (recipient, name, endpoint_id, added_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(recipient) DO UPDATE SET name = ?2, endpoint_id = ?3",
+            params![recipient, name, endpoint_id, now_ms()],
         )?;
         Ok(())
     }
@@ -477,14 +489,16 @@ impl Store {
     /// The device allowlist, oldest-first.
     pub fn list_devices(&self) -> Result<Vec<DeviceRow>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn
-            .prepare("SELECT recipient, name, added_at FROM devices ORDER BY added_at ASC")?;
+        let mut stmt = conn.prepare(
+            "SELECT recipient, name, endpoint_id, added_at FROM devices ORDER BY added_at ASC",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(DeviceRow {
                     recipient: r.get(0)?,
                     name: r.get(1)?,
-                    added_at: r.get(2)?,
+                    endpoint_id: r.get(2)?,
+                    added_at: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -546,9 +560,10 @@ fn migrate(conn: &Connection) -> Result<String> {
             value TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS devices (
-            recipient TEXT PRIMARY KEY,
-            name      TEXT NOT NULL,
-            added_at  INTEGER NOT NULL
+            recipient   TEXT PRIMARY KEY,
+            name        TEXT NOT NULL,
+            endpoint_id TEXT NOT NULL DEFAULT '',
+            added_at    INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_items_active
             ON clipboard_items(is_deleted, is_favorite, updated_at);
@@ -565,6 +580,11 @@ fn migrate(conn: &Connection) -> Result<String> {
     );
     let _ = conn.execute(
         "ALTER TABLE clipboard_items ADD COLUMN hlc TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // devices predating step 5 lack the iroh node id column.
+    let _ = conn.execute(
+        "ALTER TABLE devices ADD COLUMN endpoint_id TEXT NOT NULL DEFAULT ''",
         [],
     );
     // Stable device id: create once, reuse forever.
@@ -828,14 +848,27 @@ mod tests {
     }
 
     #[test]
-    fn prune_reclaims_soft_deleted() {
+    fn prune_keeps_fresh_tombstones_reclaims_aged() {
         let s = mem();
         let r = s
             .insert(&ClipItem::from_text("gone").unwrap(), None, false)
             .unwrap();
         s.delete(&r.id).unwrap();
+        // Fresh tombstone survives prune (peers may not have synced the delete).
+        assert_eq!(s.prune(None, None).unwrap(), 0);
+        assert_eq!(s.changes_since(None).unwrap().len(), 1, "tombstone retained");
+
+        // Age it past the grace window → now reclaimable.
+        {
+            let conn = s.conn.lock().unwrap();
+            let old = now_ms() - TOMBSTONE_GRACE_MS - 1;
+            conn.execute(
+                "UPDATE clipboard_items SET updated_at = ?1 WHERE id = ?2",
+                params![old, r.id],
+            )
+            .unwrap();
+        }
         assert_eq!(s.prune(None, None).unwrap(), 1);
-        // Row is truly gone: FTS no longer resurrects it on re-insert dedup.
         let again = s
             .insert(&ClipItem::from_text("gone").unwrap(), None, false)
             .unwrap();
@@ -967,15 +1000,16 @@ mod tests {
         let s = mem();
         assert!(s.list_devices().unwrap().is_empty());
 
-        s.add_device("age1aaa", "laptop").unwrap();
-        s.add_device("age1bbb", "phone").unwrap();
+        s.add_device("age1aaa", "laptop", "node-a").unwrap();
+        s.add_device("age1bbb", "phone", "node-b").unwrap();
         assert_eq!(s.list_devices().unwrap().len(), 2);
 
-        // Re-pairing renames in place, no duplicate.
-        s.add_device("age1aaa", "work-laptop").unwrap();
+        // Re-pairing refreshes name + node id in place, no duplicate.
+        s.add_device("age1aaa", "work-laptop", "node-a2").unwrap();
         let devs = s.list_devices().unwrap();
         assert_eq!(devs.len(), 2);
         assert_eq!(devs[0].name, "work-laptop");
+        assert_eq!(devs[0].endpoint_id, "node-a2");
 
         // Revoke drops exactly one; removing again is a no-op.
         assert!(s.remove_device("age1aaa").unwrap());

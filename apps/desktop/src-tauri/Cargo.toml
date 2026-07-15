@@ -25,3 +25,4 @@ movo-store = { path = "../../../crates/store" }
 movo-crypto = { path = "../../../crates/crypto" }
 movo-sync = { path = "../../../crates/sync" }
 getrandom = "0.2"
+tokio = { version = "1", features = ["time"] }

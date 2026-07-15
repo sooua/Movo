@@ -31,21 +31,31 @@ const PAIR_ALPN: &[u8] = b"movo/pair/1";
 /// payloads are small (a 32-byte key + a short roster). 1 MiB is head-room.
 const MAX_FRAME: usize = 1024 * 1024;
 
+/// One device on the roster: its age recipient (group key wraps to it), durable
+/// iroh node id (dialed for sync), and a UI label.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub name: String,
+    pub recipient: String,
+    pub endpoint_id: String,
+}
+
 /// What the joiner presents to the host: its durable age public key (the group
-/// key is wrapped to this) and a human label for the allowlist.
+/// key is wrapped to this), its iroh node id, and a human label.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinerHello {
     pub recipient: String,
     pub name: String,
+    pub endpoint_id: String,
 }
 
 /// What the host grants the joiner: the shared group key, its epoch, and the
-/// current device roster (name + recipient) so the joiner's allowlist matches.
+/// current device roster (incl. the host) so the joiner's allowlist matches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostGrant {
     pub group_key: [u8; 32],
     pub epoch: u64,
-    pub roster: Vec<(String, String)>,
+    pub roster: Vec<PeerInfo>,
 }
 
 /// Host side (device A). Binds a short-lived pairing endpoint; [`token`] is
@@ -232,11 +242,16 @@ mod tests {
         let grant = HostGrant {
             group_key: grant_key_bytes(&group),
             epoch: 1,
-            roster: vec![("host".into(), host_dev.recipient().to_string())],
+            roster: vec![PeerInfo {
+                name: "host".into(),
+                recipient: host_dev.recipient().to_string(),
+                endpoint_id: "host-node-id".into(),
+            }],
         };
         let hello = JoinerHello {
             recipient: join_dev.recipient().to_string(),
             name: "phone".into(),
+            endpoint_id: "joiner-node-id".into(),
         };
 
         // Run both sides concurrently.
@@ -251,9 +266,10 @@ mod tests {
         assert_eq!(got_grant.group_key, *group.as_bytes());
         assert_eq!(got_grant.epoch, 1);
         assert_eq!(got_grant.roster.len(), 1);
-        // Host learned the joiner's identity.
+        // Host learned the joiner's identity + node id.
         assert_eq!(got_hello.name, "phone");
         assert_eq!(got_hello.recipient, join_dev.recipient().to_string());
+        assert_eq!(got_hello.endpoint_id, "joiner-node-id");
     }
 
     #[tokio::test]
@@ -272,6 +288,7 @@ mod tests {
         let hello = JoinerHello {
             recipient: join_dev.recipient().to_string(),
             name: "phone".into(),
+            endpoint_id: "joiner-node-id".into(),
         };
 
         // Host opens the joiner's hello with a key derived from the wrong code →
