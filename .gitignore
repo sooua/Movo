@@ -7,3 +7,9 @@ dist
 apps/desktop/src-tauri/gen
 
 apps/desktop/src-tauri/icon-src.png
+
+# Claude Code runtime (locks, scheduled-task state)
+.claude/
+
+# Stray Pencil scratch files at repo root
+/untitled.pen
