@@ -1,0 +1,18 @@
+[package]
+name = "movo-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+movo-store = { path = "../store" }
+movo-crypto = { path = "../crypto" }
+iroh = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+bincode = "1.3"
+anyhow = { workspace = true }
+
+[dev-dependencies]
+movo-clipboard = { path = "../clipboard" }
+getrandom = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

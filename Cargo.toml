@@ -4,6 +4,7 @@ members = [
     "crates/clipboard",
     "crates/store",
     "crates/crypto",
+    "crates/sync",
     "apps/desktop/src-tauri",
 ]
 
