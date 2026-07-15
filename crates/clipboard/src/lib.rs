@@ -10,7 +10,7 @@ mod source;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -24,9 +24,20 @@ pub use source::{foreground_app, is_excluded_source};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
+/// Serializes every Win32 clipboard open within THIS process. The poll watcher
+/// (read_current, every 150ms) and paste-back (write_*) run on different
+/// threads; without this, the watcher grabs the clipboard to read our own
+/// half-written image the instant `set_image`'s EmptyClipboard bumps the
+/// sequence number — leaving `SetClipboardData` with no open clipboard
+/// (Windows error 1418). Text writes are fast enough to usually dodge it;
+/// images (large DIB) don't. ponytail: intra-process lock; external clipboard
+/// holders still need the retry loop in `write_image`.
+static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
 /// Read whatever is currently on the system clipboard, preferring text/URL
 /// over image. Returns `None` for empty/blank/unsupported content.
 pub fn read_current() -> Result<Option<ClipItem>> {
+    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cb = arboard::Clipboard::new()?;
     if let Ok(text) = cb.get_text() {
         if let Some(item) = ClipItem::from_text(&text) {
@@ -43,6 +54,7 @@ pub fn read_current() -> Result<Option<ClipItem>> {
 
 /// Write text back to the system clipboard.
 pub fn write_text(text: &str) -> Result<()> {
+    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     arboard::Clipboard::new()?.set_text(text.to_owned())?;
     Ok(())
 }
@@ -57,6 +69,7 @@ pub fn write_image(png: &[u8]) -> Result<()> {
     let img = image::load_from_memory(png)?.to_rgba8();
     let (width, height) = img.dimensions();
     let raw = img.into_raw();
+    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut last_err = None;
     for attempt in 0..6 {
         if attempt > 0 {
