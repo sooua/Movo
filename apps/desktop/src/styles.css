@@ -480,6 +480,11 @@ body {
   color: var(--fg-3);
   flex: none;
 }
+.meta-sensitive {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
 .detail-body {
   flex: 1;
   min-height: 0;

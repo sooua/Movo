@@ -361,7 +361,11 @@ function Detail({
         <span>{tr(kindKey)}</span>
         {item.source_app && <span>· {item.source_app}</span>}
         <span>· {relTime(item.updated_at)}</span>
-        {item.is_sensitive && <span>· 🔒 {tr("sensitive")}</span>}
+        {item.is_sensitive && (
+          <span className="meta-sensitive">
+            · <Lock size={12} /> {tr("sensitive")}
+          </span>
+        )}
       </div>
       <div className="detail-body">
         {item.has_image ? (
