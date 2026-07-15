@@ -9,11 +9,18 @@ use movo_store::{Record, Store};
 use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-/// Default global hotkey to summon the overlay. `CmdOrCtrl+Shift+Space` is
-/// low-conflict on both platforms (Ctrl/Cmd handled per-OS by the accelerator
-/// parser). A global shortcut pre-empts the focused app, so app-local bindings
-/// on the same chord don't clash. User-configurable hotkey comes with settings.
-const HOTKEY: &str = "CommandOrControl+Shift+Space";
+/// Global hotkey candidates to summon the overlay, tried in order — the first
+/// one not already claimed by another app wins. Machines often run other tools
+/// (clipboard managers, IME) that grab common chords, so a single fixed hotkey
+/// isn't reliable. `CmdOrCtrl`/modifiers are parsed per-OS. A global shortcut
+/// pre-empts the focused app. User-configurable hotkey comes with settings.
+const HOTKEY_CANDIDATES: &[&str] = &[
+    "CommandOrControl+Alt+H",
+    "CommandOrControl+Alt+Z",
+    "CommandOrControl+Alt+B",
+    "CommandOrControl+Shift+Y",
+    "CommandOrControl+Alt+Backslash",
+];
 
 /// Copy an item's text back onto the system clipboard (no auto-paste — see
 /// [`paste_item`] for the copy-and-paste path).
@@ -133,21 +140,35 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             // Global hotkey → toggle overlay. Registered entirely on the Rust
-            // side, so no frontend capability grant is required.
-            let hotkey: Shortcut = HOTKEY.parse().expect("HOTKEY is a valid accelerator");
-            // A clash (hotkey already claimed by another app) must not abort
-            // startup — log and carry on so the rest of the app still runs.
-            if let Err(e) =
-                app.global_shortcut()
-                    .on_shortcut(hotkey, move |app, _shortcut, event| {
+            // side, so no frontend capability grant is required. Try candidates
+            // in order and keep the first free one; a clash must not abort
+            // startup (other tools commonly hold common chords).
+            let mut active_hotkey = None;
+            for cand in HOTKEY_CANDIDATES {
+                let Ok(shortcut) = cand.parse::<Shortcut>() else {
+                    continue;
+                };
+                let registered = app
+                    .global_shortcut()
+                    .on_shortcut(shortcut, move |app, _shortcut, event| {
                         if event.state == ShortcutState::Pressed {
                             if let Some(win) = app.get_webview_window("main") {
                                 toggle_overlay(&win);
                             }
                         }
                     })
-            {
-                eprintln!("[movo] failed to register hotkey {HOTKEY}: {e}");
+                    .is_ok();
+                if registered {
+                    active_hotkey = Some(*cand);
+                    break;
+                }
+            }
+            match active_hotkey {
+                Some(h) => eprintln!("[movo] overlay hotkey: {h}"),
+                None => eprintln!(
+                    "[movo] no hotkey could be registered (all candidates taken); \
+                     overlay cannot be summoned until one is freed"
+                ),
             }
 
             // Dismiss the overlay when it loses focus (click-away to close).
