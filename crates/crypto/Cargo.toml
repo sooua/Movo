@@ -1,0 +1,16 @@
+[package]
+name = "movo-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Movo — E2EE primitives: payload AEAD, device identities, group-key envelope"
+
+[dependencies]
+anyhow.workspace = true
+# Payload AEAD — audited RustCrypto XChaCha20-Poly1305 (NCC Group 2020).
+chacha20poly1305 = "0.10"
+# Device identities + "encrypt to N X25519 recipients" envelope. age is the
+# standard, reviewed construction — we never hand-roll ECIES.
+age = "0.11"
+# OS CSPRNG for key/nonce generation.
+getrandom = "0.2"

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/clipboard",
     "crates/store",
+    "crates/crypto",
     "apps/desktop/src-tauri",
 ]
 
