@@ -34,17 +34,23 @@ const HOTKEY_CANDIDATES: &[&str] = &[
     "CommandOrControl+Alt+Backslash",
 ];
 
-/// Copy an item's text back onto the system clipboard (no auto-paste — see
-/// [`paste_item`] for the copy-and-paste path).
-// ponytail: text only. Image copy-back is still unimplemented; add when an
-// image item needs to round-trip to the clipboard.
+/// Place an item back on the system clipboard — text or image. Returns an error
+/// only if the item has neither payload.
+fn place_on_clipboard(id: &str, store: &Store) -> Result<(), String> {
+    if let Some(text) = store.plain_text(id).map_err(|e| e.to_string())? {
+        return movo_clipboard::write_text(&text).map_err(|e| e.to_string());
+    }
+    if let Some(png) = store.image_png(id).map_err(|e| e.to_string())? {
+        return movo_clipboard::write_image(&png).map_err(|e| e.to_string());
+    }
+    Err("item has no text or image payload".to_string())
+}
+
+/// Copy an item back onto the system clipboard (no auto-paste — see
+/// [`paste_item`] for the copy-and-paste path). Handles text and image items.
 #[tauri::command]
 fn copy_item(id: String, store: State<Arc<Store>>) -> Result<(), String> {
-    let text = store
-        .plain_text(&id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "item has no text payload".to_string())?;
-    movo_clipboard::write_text(&text).map_err(|e| e.to_string())
+    place_on_clipboard(&id, &store)
 }
 
 #[tauri::command]
@@ -70,11 +76,7 @@ fn search_items(
 /// clipboard, so the user can paste manually).
 #[tauri::command]
 fn paste_item(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Result<bool, String> {
-    let text = store
-        .plain_text(&id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "item has no text payload".to_string())?;
-    movo_clipboard::write_text(&text).map_err(|e| e.to_string())?;
+    place_on_clipboard(&id, &store)?;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
@@ -138,6 +140,26 @@ fn validate_hotkey(accel: String) -> bool {
     a.is_empty() || a.parse::<Shortcut>().is_ok()
 }
 
+/// Whether Movo is registered to launch at login.
+#[tauri::command]
+fn get_autostart(app: tauri::AppHandle) -> bool {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+/// Enable/disable launch at login.
+#[tauri::command]
+fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let launcher = app.autolaunch();
+    if enabled {
+        launcher.enable()
+    } else {
+        launcher.disable()
+    }
+    .map_err(|e| e.to_string())
+}
+
 /// Show + focus the overlay, or hide it if already visible (hotkey toggle).
 fn toggle_overlay(win: &WebviewWindow) {
     if matches!(win.is_visible(), Ok(true)) {
@@ -179,6 +201,10 @@ fn send_paste_keystroke() -> bool {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -376,6 +402,8 @@ pub fn run() {
             set_config,
             clear_history,
             validate_hotkey,
+            get_autostart,
+            set_autostart,
             pairing::sync_info,
             pairing::list_devices,
             pairing::pairing_start,

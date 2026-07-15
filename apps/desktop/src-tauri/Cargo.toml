@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
 enigo = "0.6"
 base64 = "0.22"
 movo-clipboard = { path = "../../../crates/clipboard" }

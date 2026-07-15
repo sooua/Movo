@@ -47,6 +47,20 @@ pub fn write_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write a stored PNG image back to the system clipboard. Decodes the PNG to the
+/// RGBA8 buffer arboard expects.
+pub fn write_image(png: &[u8]) -> Result<()> {
+    let img = image::load_from_memory(png)?.to_rgba8();
+    let (width, height) = img.dimensions();
+    let data = arboard::ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: std::borrow::Cow::Owned(img.into_raw()),
+    };
+    arboard::Clipboard::new()?.set_image(data)?;
+    Ok(())
+}
+
 /// A running clipboard watcher. Dropping it stops the background thread.
 pub struct Watcher {
     stop: Arc<AtomicBool>,

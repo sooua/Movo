@@ -112,20 +112,15 @@ export function App() {
     setTimeout(() => setNotice(null), 2000);
   }
 
-  // Selecting an item pastes it into the previously-focused app. Text items go
-  // through paste_item (copy → hide overlay → simulate paste); if the OS blocks
-  // input simulation it degrades to copy-only. Image items copy back for now.
+  // Selecting an item pastes it into the previously-focused app (text or image):
+  // copy → hide overlay → simulate paste. If the OS blocks input simulation it
+  // degrades to copy-only.
   async function activate(it: Item) {
-    if (it.plain_text) {
-      try {
-        const pasted = await invoke<boolean>("paste_item", { id: it.id });
-        if (!pasted) flash("Copied — auto-paste unavailable, paste manually");
-      } catch {
-        flash("Could not paste item");
-      }
-    } else {
-      await invoke("copy_item", { id: it.id }).catch(() => {});
-      await invoke("hide_overlay");
+    try {
+      const pasted = await invoke<boolean>("paste_item", { id: it.id });
+      if (!pasted) flash("Copied — auto-paste unavailable, paste manually");
+    } catch {
+      flash("Could not paste item");
     }
   }
   async function del(id: string) {
@@ -151,6 +146,11 @@ export function App() {
     } else if (e.key === "Escape") {
       e.preventDefault();
       invoke("hide_overlay");
+    } else if ((e.metaKey || e.ctrlKey) && e.key >= "1" && e.key <= "9") {
+      // Quick-select: ⌘/Ctrl + 1..9 pastes the Nth visible item.
+      e.preventDefault();
+      const it = visible[Number(e.key) - 1];
+      if (it) activate(it);
     } else if ((e.key === "Delete" || e.key === "Backspace") && (e.metaKey || e.ctrlKey)) {
       const it = visible[selected];
       if (it) del(it.id);
@@ -239,6 +239,7 @@ export function App() {
       <footer className="hints">
         <span><kbd>↑↓</kbd> move</span>
         <span><kbd>Enter</kbd> paste</span>
+        <span><kbd>⌘1-9</kbd> quick</span>
         <span><kbd>Esc</kbd> close</span>
         <span><kbd>⌘⌫</kbd> delete</span>
       </footer>
@@ -262,6 +263,7 @@ function Settings({
   const [maxItems, setMaxItems] = useState("");
   const [retentionDays, setRetentionDays] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
+  const [autostart, setAutostart] = useState(false);
 
   useEffect(() => {
     invoke<Config>("get_config").then((c) => {
@@ -270,7 +272,18 @@ function Settings({
       setMaxItems(c.max_items?.toString() ?? "");
       setRetentionDays(c.retention_days?.toString() ?? "");
     });
+    invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
   }, []);
+
+  async function toggleAutostart() {
+    const next = !autostart;
+    try {
+      await invoke("set_autostart", { enabled: next });
+      setAutostart(next);
+    } catch {
+      flash("Could not change launch-at-login");
+    }
+  }
 
   // Validate the accelerator on the Rust side so a typo is flagged before it
   // silently falls back to auto-probe on restart. Blank = auto (valid).
@@ -350,6 +363,12 @@ function Settings({
         placeholder="CommandOrControl+Alt+H"
         onChange={(e) => setHotkey(e.target.value)}
       />
+      <button
+        className={autostart ? "chip active" : "chip"}
+        onClick={toggleAutostart}
+      >
+        {autostart ? "✓ Launch at login" : "Launch at login"}
+      </button>
       <label className="set-label">Retention (blank = unlimited)</label>
       <div className="excl-add">
         <input
