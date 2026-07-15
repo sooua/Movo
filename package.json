@@ -1,0 +1,10 @@
+{
+  "name": "movo",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --filter movo-desktop dev",
+    "build": "pnpm --filter movo-desktop build",
+    "tauri": "pnpm --filter movo-desktop tauri"
+  }
+}

@@ -1,0 +1,293 @@
+//! Local-first history store: SQLite persistence with content-hash dedup.
+//!
+//! Schema is intentionally minimal for the local MVP (phases 1-2). Sync and
+//! encryption columns are added when those phases land, via [`migrate`].
+
+use std::{
+    path::Path,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::Result;
+use movo_clipboard::ClipItem;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+/// A history row as sent to the frontend. Blobs (image bytes) are fetched
+/// separately via [`Store::image_png`] so the list stays light.
+#[derive(Debug, Clone, Serialize)]
+pub struct Record {
+    pub id: String,
+    pub content_hash: String,
+    pub kind: String,
+    pub preview_text: String,
+    pub plain_text: Option<String>,
+    pub has_image: bool,
+    pub source_app: Option<String>,
+    pub is_favorite: bool,
+    pub is_sensitive: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        migrate(&conn)?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Insert an item, deduping by (content_hash, kind). If it already exists
+    /// (and is not deleted), the existing row is bumped to the top instead of
+    /// creating a duplicate. Returns the resulting record.
+    pub fn insert(
+        &self,
+        item: &ClipItem,
+        source_app: Option<&str>,
+        is_sensitive: bool,
+    ) -> Result<Record> {
+        let hash = item.content_hash();
+        let kind = item.kind().as_str();
+        let now = now_ms();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM clipboard_items \
+                 WHERE content_hash = ?1 AND kind = ?2 AND is_deleted = 0",
+                params![hash, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(id) = existing {
+            conn.execute(
+                "UPDATE clipboard_items SET updated_at = ?1, last_used_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+            return fetch(&conn, &id);
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO clipboard_items \
+             (id, content_hash, kind, preview_text, source_app, is_sensitive, created_at, updated_at, last_used_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7)",
+            params![id, hash, kind, item.preview(), source_app, is_sensitive, now],
+        )?;
+        let image = match item {
+            ClipItem::Image { png, .. } => Some(png.as_slice()),
+            _ => None,
+        };
+        conn.execute(
+            "INSERT INTO clipboard_content (item_id, plain_text, image_png) VALUES (?1, ?2, ?3)",
+            params![id, item.plain_text(), image],
+        )?;
+        fetch(&conn, &id)
+    }
+
+    /// Most-recent-first history, favorites floated to the top.
+    pub fn list(&self, limit: u32) -> Result<Vec<Record>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
+                    c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
+                    i.created_at, i.updated_at \
+             FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
+             WHERE i.is_deleted = 0 \
+             ORDER BY i.is_favorite DESC, i.updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], row_to_record)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Raw PNG bytes for an image item, if any.
+    pub fn image_png(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let png = conn
+            .query_row(
+                "SELECT image_png FROM clipboard_content WHERE item_id = ?1",
+                params![id],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(png)
+    }
+
+    /// Text payload for an item, if any (used to copy back to the clipboard).
+    pub fn plain_text(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let text = conn
+            .query_row(
+                "SELECT plain_text FROM clipboard_content WHERE item_id = ?1",
+                params![id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(text)
+    }
+
+    /// Soft-delete a single item.
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE clipboard_items SET is_deleted = 1, updated_at = ?2 WHERE id = ?1",
+            params![id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Toggle favorite flag; returns the new value.
+    pub fn toggle_favorite(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE clipboard_items \
+             SET is_favorite = 1 - is_favorite, updated_at = ?2 WHERE id = ?1",
+            params![id, now_ms()],
+        )?;
+        let fav: bool = conn.query_row(
+            "SELECT is_favorite FROM clipboard_items WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(fav)
+    }
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS clipboard_items (
+            id            TEXT PRIMARY KEY,
+            content_hash  TEXT NOT NULL,
+            kind          TEXT NOT NULL,
+            preview_text  TEXT NOT NULL,
+            source_app    TEXT,
+            is_favorite   INTEGER NOT NULL DEFAULT 0,
+            is_sensitive  INTEGER NOT NULL DEFAULT 0,
+            is_deleted    INTEGER NOT NULL DEFAULT 0,
+            created_at    INTEGER NOT NULL,
+            updated_at    INTEGER NOT NULL,
+            last_used_at  INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS clipboard_content (
+            item_id    TEXT PRIMARY KEY,
+            plain_text TEXT,
+            image_png  BLOB,
+            FOREIGN KEY(item_id) REFERENCES clipboard_items(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_items_active
+            ON clipboard_items(is_deleted, is_favorite, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_items_hash
+            ON clipboard_items(content_hash, kind);",
+    )?;
+    // Pre-existing dbs (created before is_sensitive existed) get the column
+    // added; duplicate-column error on fresh dbs is expected and ignored.
+    let _ = conn.execute(
+        "ALTER TABLE clipboard_items ADD COLUMN is_sensitive INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    Ok(())
+}
+
+fn fetch(conn: &Connection, id: &str) -> Result<Record> {
+    let rec = conn.query_row(
+        "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
+                c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
+                i.created_at, i.updated_at \
+         FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
+         WHERE i.id = ?1",
+        params![id],
+        row_to_record,
+    )?;
+    Ok(rec)
+}
+
+fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
+    Ok(Record {
+        id: r.get(0)?,
+        content_hash: r.get(1)?,
+        kind: r.get(2)?,
+        preview_text: r.get(3)?,
+        plain_text: r.get(4)?,
+        has_image: r.get(5)?,
+        source_app: r.get(6)?,
+        is_favorite: r.get(7)?,
+        is_sensitive: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Store {
+        Store::open(":memory:").unwrap()
+    }
+
+    #[test]
+    fn dedup_bumps_instead_of_duplicating() {
+        let s = mem();
+        let a = ClipItem::from_text("hello").unwrap();
+        let r1 = s.insert(&a, None, false).unwrap();
+        let r2 = s
+            .insert(&ClipItem::from_text("hello\r\n").unwrap(), None, false)
+            .unwrap();
+        assert_eq!(r1.id, r2.id, "same content dedups to one row");
+        assert_eq!(s.list(100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn distinct_items_persist_and_favorite_floats() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("one").unwrap(), None, false)
+            .unwrap();
+        let two = s
+            .insert(&ClipItem::from_text("two").unwrap(), None, false)
+            .unwrap();
+        s.toggle_favorite(&two.id).unwrap();
+        let list = s.list(100).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, two.id, "favorite floats to top");
+        assert!(list[0].is_favorite);
+    }
+
+    #[test]
+    fn sensitive_flag_persists() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("secret").unwrap(), None, true)
+            .unwrap();
+        assert!(s.list(100).unwrap()[0].is_sensitive);
+    }
+
+    #[test]
+    fn delete_hides_from_list() {
+        let s = mem();
+        let r = s
+            .insert(&ClipItem::from_text("x").unwrap(), None, false)
+            .unwrap();
+        s.delete(&r.id).unwrap();
+        assert!(s.list(100).unwrap().is_empty());
+    }
+}

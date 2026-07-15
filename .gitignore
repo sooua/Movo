@@ -1,0 +1,9 @@
+/target
+**/target
+node_modules
+dist
+*.log
+.DS_Store
+apps/desktop/src-tauri/gen
+
+apps/desktop/src-tauri/icon-src.png
