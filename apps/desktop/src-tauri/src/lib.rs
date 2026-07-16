@@ -398,6 +398,11 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        // Auto-update (checked from the frontend via the updater plugin) +
+        // process (relaunch after install). Endpoint + signing pubkey live in
+        // tauri.conf.json; the private signing key is user/CI-held, never here.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
