@@ -448,6 +448,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merged_signal_fires_only_on_real_change() {
+        let gk = GroupKey::generate();
+        let (a, a_store, _ka) = node(&gk).await;
+        let (b, b_store, _kb) = node(&gk).await;
+        let b_sig = b.merged_signal();
+
+        // A inserts, then A dials B → B merges a genuinely new row → B's
+        // merged signal fires (permit is stored, so notified() resolves now).
+        a_store.insert(&text("live clip"), None, false, "").unwrap();
+        sync(&a, &b).await;
+        tokio::time::timeout(Duration::from_secs(2), b_sig.notified())
+            .await
+            .expect("receiver notified when a new row lands");
+        assert_eq!(b_store.list(100).unwrap().len(), 1);
+
+        // Sync again with nothing new: B re-receives the same row (LWW no-op),
+        // so no state changes and the signal must stay silent.
+        sync(&a, &b).await;
+        let silent = tokio::time::timeout(Duration::from_millis(300), b_sig.notified()).await;
+        assert!(silent.is_err(), "no notification when nothing changed");
+    }
+
+    #[tokio::test]
     async fn insert_favorite_and_tombstone_converge() {
         let gk = GroupKey::generate();
         let (a, a_store, _ka) = node(&gk).await;
