@@ -333,8 +333,14 @@ export function App() {
   return (
     <div className="app" onKeyDown={onKeyDown}>
       <header className="titlebar" data-tauri-drag-region>
-        <MovoMark size={24} />
-        <span className="brand" data-tauri-drag-region>Movo</span>
+        <span
+          className="home-btn"
+          onClick={() => setShowSettings(false)}
+          title={tr("tray_show")}
+        >
+          <MovoMark size={24} />
+          <span className="brand">Movo</span>
+        </span>
         <span className="count" data-tauri-drag-region>
           {visible.length} {tr("items")}
         </span>

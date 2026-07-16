@@ -96,6 +96,12 @@ body {
   display: block;
   margin-right: -4px;
 }
+.home-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
 .brand {
   font-family: var(--serif);
   font-weight: 500;
