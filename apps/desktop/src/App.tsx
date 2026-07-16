@@ -31,6 +31,7 @@ interface Item {
   preview_text: string;
   plain_text: string | null;
   has_image: boolean;
+  has_html: boolean;
   source_app: string | null;
   is_favorite: boolean;
   is_pinned: boolean;
@@ -472,6 +473,7 @@ function Detail({
         {!item.has_image && (
           <span>· {(item.plain_text ?? item.preview_text).length} {tr("chars")}</span>
         )}
+        {item.has_html && <span className="meta-rich">· {tr("rich_text")}</span>}
         <span>· {relTime(item.updated_at)}</span>
         {item.is_sensitive && (
           <span className="meta-sensitive">

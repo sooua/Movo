@@ -26,6 +26,14 @@ impl ClipKind {
 pub enum ClipItem {
     Text(String),
     Url(String),
+    /// Rich text: HTML source kept for formatted paste-back, plus a plain-text
+    /// fallback that drives kind/preview/search/dedup. Its `kind()` is still
+    /// Text or Url (based on the plain text) — the HTML rides along as a
+    /// sidecar so the rest of the app treats it like a normal text item.
+    Rich {
+        html: String,
+        plain: String,
+    },
     Image {
         png: Vec<u8>,
         width: usize,
@@ -38,8 +46,34 @@ impl ClipItem {
         match self {
             ClipItem::Text(_) => ClipKind::Text,
             ClipItem::Url(_) => ClipKind::Url,
+            ClipItem::Rich { plain, .. } => {
+                if is_url(plain) {
+                    ClipKind::Url
+                } else {
+                    ClipKind::Text
+                }
+            }
             ClipItem::Image { .. } => ClipKind::Image,
         }
+    }
+
+    /// HTML source for a rich-text item (for formatted paste-back); `None` for
+    /// plain text, url, and image items.
+    pub fn html(&self) -> Option<&str> {
+        match self {
+            ClipItem::Rich { html, .. } => Some(html),
+            _ => None,
+        }
+    }
+
+    /// Build a rich-text item from clipboard HTML + its plain-text fallback.
+    /// Returns `None` when the plain text is blank (nothing to show/search).
+    pub fn from_rich(html: String, plain: &str) -> Option<Self> {
+        let n = normalize_text(plain);
+        if n.trim().is_empty() {
+            return None;
+        }
+        Some(ClipItem::Rich { html, plain: n })
     }
 
     /// Build a text/url item from raw clipboard text. Returns `None` for
@@ -71,6 +105,7 @@ impl ClipItem {
         h.update([0u8]);
         match self {
             ClipItem::Text(s) | ClipItem::Url(s) => h.update(dedup_norm(s).as_bytes()),
+            ClipItem::Rich { plain, .. } => h.update(dedup_norm(plain).as_bytes()),
             ClipItem::Image { png, .. } => h.update(png),
         }
         let digest = h.finalize();
@@ -84,7 +119,7 @@ impl ClipItem {
     /// Short human preview for the history list.
     pub fn preview(&self) -> String {
         match self {
-            ClipItem::Text(s) | ClipItem::Url(s) => {
+            ClipItem::Text(s) | ClipItem::Url(s) | ClipItem::Rich { plain: s, .. } => {
                 let t = s.trim();
                 let mut p: String = t.chars().take(200).collect();
                 if t.chars().count() > 200 {
@@ -98,7 +133,7 @@ impl ClipItem {
 
     pub fn plain_text(&self) -> Option<&str> {
         match self {
-            ClipItem::Text(s) | ClipItem::Url(s) => Some(s),
+            ClipItem::Text(s) | ClipItem::Url(s) | ClipItem::Rich { plain: s, .. } => Some(s),
             ClipItem::Image { .. } => None,
         }
     }
@@ -141,6 +176,21 @@ mod tests {
             ClipItem::from_text("see https://x.com").map(|i| i.kind()),
             Some(ClipKind::Text)
         );
+    }
+
+    #[test]
+    fn rich_kind_follows_plain_and_dedups_with_text() {
+        let rich = ClipItem::from_rich("<b>hi</b>".into(), "hi").unwrap();
+        assert_eq!(rich.kind(), ClipKind::Text);
+        assert_eq!(rich.html(), Some("<b>hi</b>"));
+        // Rich dedups with the same plain text copied without formatting.
+        let plain = ClipItem::from_text("hi").unwrap();
+        assert_eq!(rich.content_hash(), plain.content_hash());
+        // A url plain text yields url kind even when captured as rich.
+        let rurl = ClipItem::from_rich("<a>x</a>".into(), "https://x.com").unwrap();
+        assert_eq!(rurl.kind(), ClipKind::Url);
+        // Blank plain text → not captured.
+        assert!(ClipItem::from_rich("<i></i>".into(), "  ").is_none());
     }
 
     #[test]

@@ -42,6 +42,18 @@ static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 pub fn read_current() -> Result<Option<ClipItem>> {
     let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = ClipboardContext::new().map_err(|e| anyhow!("clipboard open: {e}"))?;
+    // Rich text first: keep the HTML for formatted paste-back, with the plain
+    // text (always present alongside CF_HTML) as the fallback that drives
+    // kind/preview/search. Falls through to plain text if there's no HTML.
+    if ctx.has(ContentFormat::Html) {
+        if let (Ok(html), Ok(text)) = (ctx.get_html(), ctx.get_text()) {
+            if !html.trim().is_empty() {
+                if let Some(item) = ClipItem::from_rich(html, &text) {
+                    return Ok(Some(item));
+                }
+            }
+        }
+    }
     if ctx.has(ContentFormat::Text) {
         if let Ok(text) = ctx.get_text() {
             if let Some(item) = ClipItem::from_text(&text) {
@@ -70,6 +82,19 @@ pub fn write_text(text: &str) -> Result<()> {
     let ctx = ClipboardContext::new().map_err(|e| anyhow!("clipboard open: {e}"))?;
     ctx.set_text(text.to_owned())
         .map_err(|e| anyhow!("set_text: {e}"))
+}
+
+/// Write rich text back: both HTML (formatted paste target) and a plain-text
+/// fallback in one clipboard set, so plain-text fields still receive something.
+pub fn write_html(html: &str, plain: &str) -> Result<()> {
+    use clipboard_rs::common::ClipboardContent;
+    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = ClipboardContext::new().map_err(|e| anyhow!("clipboard open: {e}"))?;
+    ctx.set(vec![
+        ClipboardContent::Html(html.to_owned()),
+        ClipboardContent::Text(plain.to_owned()),
+    ])
+    .map_err(|e| anyhow!("set html+text: {e}"))
 }
 
 /// Write a stored PNG image back to the system clipboard. clipboard-rs decodes

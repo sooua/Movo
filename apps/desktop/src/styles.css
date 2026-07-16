@@ -724,6 +724,9 @@ body {
   align-items: center;
   gap: 3px;
 }
+.meta-rich {
+  color: var(--accent);
+}
 .chip-icon {
   vertical-align: -2px;
   margin-right: 3px;

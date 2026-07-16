@@ -26,7 +26,7 @@ pub enum Sensitivity {
 /// Classify a captured item.
 pub fn classify(item: &ClipItem) -> Sensitivity {
     let text = match item {
-        ClipItem::Text(s) | ClipItem::Url(s) => s.as_str(),
+        ClipItem::Text(s) | ClipItem::Url(s) | ClipItem::Rich { plain: s, .. } => s.as_str(),
         // ponytail: images aren't scanned yet. Add OCR/QR scanning only if a
         // real need shows up — it's expensive and out of scope for phase 4.
         ClipItem::Image { .. } => return Sensitivity::Normal,

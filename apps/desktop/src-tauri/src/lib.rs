@@ -42,6 +42,12 @@ struct CaptureGate(Arc<std::sync::atomic::AtomicBool>);
 /// Place an item back on the system clipboard — text or image. Returns an error
 /// only if the item has neither payload.
 fn place_on_clipboard(id: &str, store: &Store) -> Result<(), String> {
+    // Rich text: restore HTML formatting, with the plain text as fallback so
+    // plain fields still receive something.
+    if let Some(html) = store.html(id).map_err(|e| e.to_string())? {
+        let plain = store.plain_text(id).map_err(|e| e.to_string())?.unwrap_or_default();
+        return movo_clipboard::write_html(&html, &plain).map_err(|e| e.to_string());
+    }
     if let Some(text) = store.plain_text(id).map_err(|e| e.to_string())? {
         return movo_clipboard::write_text(&text).map_err(|e| e.to_string());
     }

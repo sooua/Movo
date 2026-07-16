@@ -35,6 +35,8 @@ pub struct Record {
     pub preview_text: String,
     pub plain_text: Option<String>,
     pub has_image: bool,
+    /// Whether this item carries an HTML payload for formatted paste-back.
+    pub has_html: bool,
     pub source_app: Option<String>,
     pub is_favorite: bool,
     pub is_pinned: bool,
@@ -68,6 +70,8 @@ pub struct SyncRow {
     pub preview_text: String,
     pub plain_text: Option<String>,
     pub image_png: Option<Vec<u8>>,
+    #[serde(default)]
+    pub html: Option<String>,
     pub source_app: Option<String>,
     pub is_favorite: bool,
     #[serde(default)]
@@ -177,8 +181,9 @@ impl Store {
             _ => None,
         };
         conn.execute(
-            "INSERT INTO clipboard_content (item_id, plain_text, image_png) VALUES (?1, ?2, ?3)",
-            params![id, item.plain_text(), image],
+            "INSERT INTO clipboard_content (item_id, plain_text, image_png, html) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, item.plain_text(), image, item.html()],
         )?;
         conn.execute(
             "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
@@ -198,7 +203,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
                     c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
-                    i.created_at, i.updated_at, i.secret_kind \
+                    i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL \
              FROM clipboard_fts f \
              JOIN clipboard_items i ON i.id = f.item_id \
              JOIN clipboard_content c ON c.item_id = i.id \
@@ -217,7 +222,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
                     c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
-                    i.created_at, i.updated_at, i.secret_kind \
+                    i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.is_deleted = 0 \
              ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?1",
@@ -254,6 +259,20 @@ impl Store {
             .optional()?
             .flatten();
         Ok(text)
+    }
+
+    /// HTML payload for a rich-text item, if any (for formatted paste-back).
+    pub fn html(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let html = conn
+            .query_row(
+                "SELECT html FROM clipboard_content WHERE item_id = ?1",
+                params![id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(html)
     }
 
     /// Soft-delete a single item.
@@ -367,7 +386,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, c.image_png, \
                     i.source_app, i.is_favorite, i.is_sensitive, i.is_deleted, i.created_at, i.hlc, \
-                    i.secret_kind, i.is_pinned \
+                    i.secret_kind, i.is_pinned, c.html \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.hlc > ?1 ORDER BY i.hlc ASC",
         )?;
@@ -389,6 +408,7 @@ impl Store {
                     hlc: r.get(11)?,
                     secret_kind: r.get(12)?,
                     is_pinned: r.get(13)?,
+                    html: r.get(14)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -454,9 +474,9 @@ impl Store {
                     ],
                 )?;
                 conn.execute(
-                    "INSERT INTO clipboard_content (item_id, plain_text, image_png) \
-                     VALUES (?1, ?2, ?3)",
-                    params![row.id, row.plain_text, row.image_png],
+                    "INSERT INTO clipboard_content (item_id, plain_text, image_png, html) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![row.id, row.plain_text, row.image_png, row.html],
                 )?;
                 conn.execute(
                     "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
@@ -601,6 +621,7 @@ fn migrate(conn: &Connection) -> Result<String> {
             item_id    TEXT PRIMARY KEY,
             plain_text TEXT,
             image_png  BLOB,
+            html       TEXT,
             FOREIGN KEY(item_id) REFERENCES clipboard_items(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS sync_meta (
@@ -636,6 +657,9 @@ fn migrate(conn: &Connection) -> Result<String> {
         "ALTER TABLE clipboard_items ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // Rich-text sidecar: HTML payload for formatted paste-back (item stays a
+    // normal text/url row; this just rides along in the content table).
+    let _ = conn.execute("ALTER TABLE clipboard_content ADD COLUMN html TEXT", []);
     // devices predating step 5 lack the iroh node id column.
     let _ = conn.execute(
         "ALTER TABLE devices ADD COLUMN endpoint_id TEXT NOT NULL DEFAULT ''",
@@ -782,7 +806,7 @@ fn fetch(conn: &Connection, id: &str) -> Result<Record> {
     let rec = conn.query_row(
         "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
                 c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
-                i.created_at, i.updated_at, i.secret_kind \
+                i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL \
          FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
          WHERE i.id = ?1",
         params![id],
@@ -806,6 +830,7 @@ fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
         secret_kind: r.get(12)?,
+        has_html: r.get(13)?,
     })
 }
 
@@ -871,6 +896,23 @@ mod tests {
         // Unpin returns to recency order (favorite floats back to top).
         assert!(!s.toggle_pin(&pin.id).unwrap());
         assert_eq!(s.list(100).unwrap()[0].id, fav.id);
+    }
+
+    #[test]
+    fn rich_text_stores_html_sidecar() {
+        let s = mem();
+        let item = ClipItem::from_rich("<b>hi</b>".into(), "hi").unwrap();
+        let r = s.insert(&item, None, false, "").unwrap();
+        assert!(r.has_html, "rich item flagged has_html");
+        assert_eq!(r.kind, "text", "kind still derived from plain text");
+        assert_eq!(s.html(&r.id).unwrap().as_deref(), Some("<b>hi</b>"));
+        assert_eq!(s.plain_text(&r.id).unwrap().as_deref(), Some("hi"));
+        // A plain-text item carries no html.
+        let t = s
+            .insert(&ClipItem::from_text("plain").unwrap(), None, false, "")
+            .unwrap();
+        assert!(!t.has_html);
+        assert!(s.html(&t.id).unwrap().is_none());
     }
 
     #[test]
