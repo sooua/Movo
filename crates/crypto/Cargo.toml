@@ -23,3 +23,7 @@ spake2 = "=0.4.0"
 # the raw secret's length). Standard RustCrypto KDF.
 hkdf = "0.12"
 sha2 = "0.10"
+# App-lock PIN verifier — audited RustCrypto Argon2id. The PIN only gates the
+# UI (the local DB stays plaintext by design), so this resists casual
+# inspection of the stored hash, not offline attack on a plaintext-DB machine.
+argon2 = "0.5"

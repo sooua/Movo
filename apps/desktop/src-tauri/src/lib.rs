@@ -153,6 +153,36 @@ fn add_snippet(text: String, store: State<Arc<Store>>) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether an app-lock PIN is configured (a non-empty verifier in `sync_meta`).
+#[tauri::command]
+fn pin_is_set(store: State<Arc<Store>>) -> Result<bool, String> {
+    let h = store.meta_get("pin_hash").map_err(|e| e.to_string())?;
+    Ok(h.is_some_and(|s| !s.is_empty()))
+}
+
+/// Set (or, with a blank `pin`, clear) the app-lock PIN. The PIN gates the UI
+/// only; the local DB is plaintext by design. Stored as an Argon2id verifier.
+#[tauri::command]
+fn set_pin(pin: String, store: State<Arc<Store>>) -> Result<(), String> {
+    let pin = pin.trim();
+    let value = if pin.is_empty() {
+        String::new() // clear: empty verifier reads back as "not set"
+    } else {
+        movo_crypto::hash_pin(pin).map_err(|e| e.to_string())?
+    };
+    store.meta_set("pin_hash", &value).map_err(|e| e.to_string())
+}
+
+/// Check a PIN against the stored verifier. Returns true when it matches, or
+/// when no PIN is set (nothing to unlock).
+#[tauri::command]
+fn verify_pin(pin: String, store: State<Arc<Store>>) -> Result<bool, String> {
+    match store.meta_get("pin_hash").map_err(|e| e.to_string())? {
+        Some(h) if !h.is_empty() => Ok(movo_crypto::verify_pin(pin.trim(), &h)),
+        _ => Ok(true),
+    }
+}
+
 /// PNG bytes for an image item, as a `data:` URL for direct <img> rendering.
 #[tauri::command]
 fn image_data(id: String, store: State<Arc<Store>>) -> Result<Option<String>, String> {
@@ -546,6 +576,9 @@ pub fn run() {
             toggle_favorite,
             toggle_pin,
             add_snippet,
+            pin_is_set,
+            set_pin,
+            verify_pin,
             copy_item,
             paste_item,
             hide_overlay,

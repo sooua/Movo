@@ -164,6 +164,32 @@ pub fn unwrap_group_key(wrapped: &[u8], identity: &DeviceIdentity) -> Result<Gro
     Ok(GroupKey::from_bytes(arr))
 }
 
+/// Hash an app-lock PIN into a PHC verifier string (Argon2id, random salt) for
+/// on-disk storage. The PIN gates the UI only — the local DB is plaintext — so
+/// this protects the *stored hash* from casual inspection, not data at rest.
+pub fn hash_pin(pin: &str) -> Result<String> {
+    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
+    use argon2::Argon2;
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(pin.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| anyhow!("argon2 hash: {e}"))
+}
+
+/// Verify a PIN against a [`hash_pin`] verifier string. Returns `false` on any
+/// mismatch or malformed hash — never errors on a wrong PIN.
+pub fn verify_pin(pin: &str, hash: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    use argon2::Argon2;
+    match PasswordHash::new(hash) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(pin.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Fill an array of any length from the OS CSPRNG.
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
@@ -253,5 +279,16 @@ mod tests {
     #[test]
     fn wrap_requires_recipients() {
         assert!(wrap_group_key(&GroupKey::generate(), &[]).is_err());
+    }
+
+    #[test]
+    fn pin_hash_verifies_and_rejects() {
+        let h = hash_pin("1234").unwrap();
+        assert!(verify_pin("1234", &h));
+        assert!(!verify_pin("0000", &h));
+        // Distinct salts → distinct hashes for the same PIN.
+        assert_ne!(h, hash_pin("1234").unwrap());
+        // Malformed stored hash never panics, just fails.
+        assert!(!verify_pin("1234", "not-a-phc-string"));
     }
 }

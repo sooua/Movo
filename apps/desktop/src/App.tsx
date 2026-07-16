@@ -139,6 +139,7 @@ export function App() {
   const [deviceCount, setDeviceCount] = useState(0);
   const [paused, setPaused] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
+  const [locked, setLocked] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   // Last item the user explicitly selected, by id — lets selection survive a
   // background re-capture reordering the list (#8) instead of jumping.
@@ -165,6 +166,7 @@ export function App() {
   useEffect(() => {
     refreshDevices();
     invoke<boolean>("get_paused").then(setPaused).catch(() => {});
+    invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
     const uns = [
       listen("clip-added", () => setTick((n) => n + 1)),
       listen("device-paired", refreshDevices),
@@ -175,6 +177,8 @@ export function App() {
         setSelected(0);
         selectedIdRef.current = null;
         setTick((n) => n + 1);
+        // Re-lock on every summon when a PIN is configured.
+        invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
         searchRef.current?.focus();
       }),
     ];
@@ -310,9 +314,11 @@ export function App() {
           <button className="tbtn" title={tr("theme")} onClick={toggleTheme}>
             {theme === "dark" ? <Moon size={17} /> : <Sun size={17} />}
           </button>
-          <button className="tbtn" title={tr("settings")} onClick={() => setShowSettings((s) => !s)}>
-            <SettingsIcon size={17} />
-          </button>
+          {!locked && (
+            <button className="tbtn" title={tr("settings")} onClick={() => setShowSettings((s) => !s)}>
+              <SettingsIcon size={17} />
+            </button>
+          )}
           <button className="tbtn" title={tr("minimize")} onClick={() => invoke("minimize_window")}>
             <Minus size={17} />
           </button>
@@ -322,7 +328,9 @@ export function App() {
         </div>
       </header>
 
-      {showSettings ? (
+      {locked ? (
+        <PinGate tr={tr} onUnlock={() => setLocked(false)} />
+      ) : showSettings ? (
         <Settings
           tr={tr}
           lang={lang}
@@ -411,7 +419,7 @@ export function App() {
       )}
 
       {notice && <div className="notice">{notice}</div>}
-      {!showSettings && (
+      {!showSettings && !locked && (
         <footer className="hints">
           <span><kbd>↑↓</kbd> {tr("hint_move")}</span>
           <span><kbd>↵</kbd> {tr("hint_paste")}</span>
@@ -481,6 +489,47 @@ function Detail({
   );
 }
 
+// App-lock screen: shown instead of history when a PIN is set and the overlay
+// has just been summoned. Unlocks the current session only (re-locks on next
+// summon). The PIN gates the UI; the local DB is plaintext by design.
+function PinGate({ tr, onUnlock }: { tr: (k: Key) => string; onUnlock: () => void }) {
+  const [pin, setPin] = useState("");
+  const [err, setErr] = useState(false);
+  async function submit() {
+    const ok = await invoke<boolean>("verify_pin", { pin });
+    if (ok) onUnlock();
+    else {
+      setErr(true);
+      setPin("");
+    }
+  }
+  return (
+    <div className="pin-gate">
+      <Lock size={30} className="pin-lock" />
+      <div className="pin-title">{tr("app_locked")}</div>
+      <input
+        className={err ? "pin-input err" : "pin-input"}
+        type="password"
+        inputMode="numeric"
+        autoFocus
+        placeholder={tr("pin_enter")}
+        value={pin}
+        onChange={(e) => {
+          setPin(e.target.value);
+          setErr(false);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") submit();
+        }}
+      />
+      {err && <div className="pin-err">{tr("pin_wrong")}</div>}
+      <button className="chip active" onClick={submit}>
+        {tr("unlock")}
+      </button>
+    </div>
+  );
+}
+
 function Settings({
   tr,
   lang,
@@ -506,6 +555,8 @@ function Settings({
   const [confirmAll, setConfirmAll] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [pinSet, setPinSet] = useState(false);
+  const [pinDraft, setPinDraft] = useState<string | null>(null);
   const [cat, setCat] = useState<"general" | "history" | "devices">("general");
   const [os, setOs] = useState("windows");
   const [recording, setRecording] = useState(false);
@@ -519,6 +570,7 @@ function Settings({
     });
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
     invoke<boolean>("get_paused").then(setPaused).catch(() => {});
+    invoke<boolean>("pin_is_set").then(setPinSet).catch(() => {});
     invoke<string>("platform").then(setOs).catch(() => {});
   }, []);
 
@@ -526,6 +578,20 @@ function Settings({
     const next = !paused;
     setPaused(next);
     invoke("set_paused", { paused: next }).catch(() => setPaused(!next));
+  }
+
+  async function savePin() {
+    const pin = (pinDraft ?? "").trim();
+    await invoke("set_pin", { pin });
+    setPinSet(pin.length > 0);
+    setPinDraft(null);
+    flash(pin ? tr("pin_saved") : tr("pin_cleared"));
+  }
+  async function clearPin() {
+    await invoke("set_pin", { pin: "" });
+    setPinSet(false);
+    setPinDraft(null);
+    flash(tr("pin_cleared"));
   }
 
   async function applyHotkey(accel: string) {
@@ -705,6 +771,40 @@ function Settings({
                     <span className="track" />
                   </label>
                 </div>
+              </div>
+              <div className={pinDraft !== null ? "set-row stack" : "set-row"}>
+                <div className="set-row-label">
+                  <span className="set-row-title">{tr("app_lock")}</span>
+                  <span className="set-row-desc">{tr("app_lock_desc")}</span>
+                </div>
+                {pinDraft === null ? (
+                  <div className="set-row-ctl">
+                    <button className="chip" onClick={() => setPinDraft("")}>
+                      {tr(pinSet ? "pin_change" : "pin_set")}
+                    </button>
+                    {pinSet && (
+                      <button className="chip" onClick={clearPin}>{tr("do_clear")}</button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="set-row-ctl pin-edit">
+                    <input
+                      className="search"
+                      type="password"
+                      inputMode="numeric"
+                      autoFocus
+                      placeholder={tr("pin_placeholder")}
+                      value={pinDraft}
+                      onChange={(e) => setPinDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") savePin();
+                        if (e.key === "Escape") setPinDraft(null);
+                      }}
+                    />
+                    <button className="chip active" onClick={savePin}>{tr("save")}</button>
+                    <button className="chip" onClick={() => setPinDraft(null)}>{tr("cancel")}</button>
+                  </div>
+                )}
               </div>
             </div>
           )}

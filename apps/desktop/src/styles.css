@@ -210,7 +210,6 @@ body {
 
 /* snippet compose */
 .snippet-add {
-  margin-left: auto;
   padding: 4px 8px;
 }
 .compose {
@@ -239,6 +238,59 @@ body {
 .compose-actions {
   display: flex;
   gap: 6px;
+}
+
+/* app-lock PIN gate */
+.pin-gate {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 40px;
+}
+.pin-lock {
+  color: var(--accent);
+}
+.pin-title {
+  font-family: var(--serif);
+  font-size: 18px;
+  color: var(--fg);
+}
+.pin-input {
+  width: 180px;
+  padding: 9px 12px;
+  text-align: center;
+  letter-spacing: 4px;
+  border: 1px solid var(--border-2);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 16px;
+  outline: none;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.pin-input:focus {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px rgba(56, 152, 236, 0.15);
+}
+.pin-input.err {
+  border-color: var(--accent);
+}
+.pin-err {
+  color: var(--accent);
+  font-size: 13px;
+}
+.pin-edit {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.pin-edit .search {
+  margin: 0;
+  width: 150px;
 }
 
 /* filter chips */
