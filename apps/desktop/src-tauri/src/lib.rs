@@ -39,6 +39,12 @@ const HOTKEY_CANDIDATES: &[&str] = &[
 /// stops after a restart.
 struct CaptureGate(Arc<std::sync::atomic::AtomicBool>);
 
+/// Notifies the sync loop to push immediately instead of waiting for the next
+/// poll tick — fired on every local mutation (capture, favorite, pin, delete,
+/// snippet) so changes reach peers in ~seconds. Coalesces bursts: `notify_one`
+/// stores at most one permit, so a flurry of copies collapses to one extra sync.
+struct SyncTrigger(Arc<tokio::sync::Notify>);
+
 /// Place an item back on the system clipboard — text or image. Returns an error
 /// only if the item has neither payload.
 fn place_on_clipboard(id: &str, store: &Store) -> Result<(), String> {
@@ -118,8 +124,10 @@ fn minimize_window(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-fn delete_item(id: String, store: State<Arc<Store>>) -> Result<(), String> {
-    store.delete(&id).map_err(|e| e.to_string())
+fn delete_item(id: String, store: State<Arc<Store>>, trigger: State<SyncTrigger>) -> Result<(), String> {
+    store.delete(&id).map_err(|e| e.to_string())?;
+    trigger.0.notify_one();
+    Ok(())
 }
 
 #[tauri::command]
@@ -134,20 +142,28 @@ fn set_paused(paused: bool, gate: State<CaptureGate>, app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-fn toggle_favorite(id: String, store: State<Arc<Store>>) -> Result<bool, String> {
-    store.toggle_favorite(&id).map_err(|e| e.to_string())
+fn toggle_favorite(id: String, store: State<Arc<Store>>, trigger: State<SyncTrigger>) -> Result<bool, String> {
+    let v = store.toggle_favorite(&id).map_err(|e| e.to_string())?;
+    trigger.0.notify_one();
+    Ok(v)
 }
 
 #[tauri::command]
-fn toggle_pin(id: String, store: State<Arc<Store>>) -> Result<bool, String> {
-    store.toggle_pin(&id).map_err(|e| e.to_string())
+fn toggle_pin(id: String, store: State<Arc<Store>>, trigger: State<SyncTrigger>) -> Result<bool, String> {
+    let v = store.toggle_pin(&id).map_err(|e| e.to_string())?;
+    trigger.0.notify_one();
+    Ok(v)
 }
 
 /// Create a user-authored snippet: a text clip inserted by hand (source
 /// "snippet") and pinned so it floats to the top and is exempt from retention
 /// pruning. Reuses the normal insert pipeline — snippets are just pinned clips.
 #[tauri::command]
-fn add_snippet(text: String, store: State<Arc<Store>>) -> Result<(), String> {
+fn add_snippet(
+    text: String,
+    store: State<Arc<Store>>,
+    trigger: State<SyncTrigger>,
+) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("empty snippet".into());
@@ -160,6 +176,7 @@ fn add_snippet(text: String, store: State<Arc<Store>>) -> Result<(), String> {
     if !rec.is_pinned {
         store.toggle_pin(&rec.id).map_err(|e| e.to_string())?;
     }
+    trigger.0.notify_one();
     Ok(())
 }
 
@@ -424,6 +441,12 @@ pub fn run() {
             let capture_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
             app.manage(CaptureGate(capture_gate.clone()));
 
+            // Immediate-sync signal: local mutations fire this to push now
+            // instead of waiting for the poll tick. Shared with the sync loop
+            // (waits on it), the watcher, and the mutation commands (fire it).
+            let sync_trigger = Arc::new(tokio::sync::Notify::new());
+            app.manage(SyncTrigger(sync_trigger.clone()));
+
             // Global hotkey → toggle overlay. Registered on the Rust side (no
             // frontend capability needed); the user's configured chord first,
             // then fallbacks. Re-registered live by the `set_hotkey` command.
@@ -503,14 +526,17 @@ pub fn run() {
             // key (created on first run). Commands use it to add/revoke devices.
             app.manage(pairing::SyncState::init(store.clone())?);
 
-            // Bring up the sync node and a LAN auto-dial loop: every interval,
-            // sync with each allowlisted peer (mDNS resolves its address). The
-            // group key is shared with the node, so pairing/revocation apply live.
+            // Bring up the sync node and a LAN auto-dial loop: sync with each
+            // allowlisted peer (mDNS resolves its address) immediately on any
+            // local change (SyncTrigger) and at worst every SYNC_INTERVAL as a
+            // fallback. The group key is shared with the node, so pairing/
+            // revocation apply live.
             {
                 let sync_state = app.state::<pairing::SyncState>();
                 let sk = sync_state.iroh_secret();
                 let keys = sync_state.keys();
                 let sync_store = store.clone();
+                let sync_signal = sync_trigger.clone();
                 tauri::async_runtime::spawn(async move {
                     let node = match movo_sync::SyncNode::spawn_from_bytes(
                         sk,
@@ -537,7 +563,12 @@ pub fn run() {
                                 eprintln!("[movo] sync with {} failed: {e:#}", d.name);
                             }
                         }
-                        tokio::time::sleep(SYNC_INTERVAL).await;
+                        // Push immediately when a local change fires the signal,
+                        // otherwise fall back to the poll interval.
+                        tokio::select! {
+                            _ = sync_signal.notified() => {}
+                            _ = tokio::time::sleep(SYNC_INTERVAL) => {}
+                        }
                     }
                 });
             }
@@ -551,6 +582,7 @@ pub fn run() {
 
             let handle = app.handle().clone();
             let watch_settings = settings.clone();
+            let watch_trigger = sync_trigger.clone();
             let watcher = Watcher::spawn(move |item, source| {
                 // Capture paused from the tray/settings: drop everything.
                 if capture_gate.load(std::sync::atomic::Ordering::Relaxed) {
@@ -583,6 +615,8 @@ pub fn run() {
                 match store.insert(&item, source.as_deref(), is_sensitive, secret_kind) {
                     Ok(rec) => {
                         let _ = handle.emit("clip-added", rec);
+                        // Push this new item to peers now, not on the next tick.
+                        watch_trigger.notify_one();
                         // Enforce retention as history grows (cheap no-op when
                         // under the limits).
                         let cfg = watch_settings.get();
