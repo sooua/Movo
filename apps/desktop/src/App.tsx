@@ -159,6 +159,7 @@ export function App() {
   const [draft, setDraft] = useState<string | null>(null);
   const [locked, setLocked] = useState(false);
   const [needsAx, setNeedsAx] = useState(false);
+  const [os, setOs] = useState("windows");
   const searchRef = useRef<HTMLInputElement>(null);
   // Last item the user explicitly selected, by id — lets selection survive a
   // background re-capture reordering the list (#8) instead of jumping.
@@ -166,6 +167,16 @@ export function App() {
   const tr = (k: Key) => t(lang, k);
 
   useEffect(() => applyTheme(theme), [theme]);
+
+  // Relabel the tray menu in the current language (the Rust-built tray starts
+  // in English until the UI pushes the locale here).
+  useEffect(() => {
+    invoke("set_tray_labels", {
+      show: t(lang, "tray_show"),
+      pause: t(lang, "pause_capture"),
+      quit: t(lang, "tray_quit"),
+    }).catch(() => {});
+  }, [lang]);
 
   useEffect(() => {
     let alive = true;
@@ -186,6 +197,7 @@ export function App() {
     refreshDevices();
     invoke<boolean>("get_paused").then(setPaused).catch(() => {});
     invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
+    invoke<string>("platform").then(setOs).catch(() => {});
     const uns = [
       listen("clip-added", () => setTick((n) => n + 1)),
       listen("device-paired", refreshDevices),
@@ -464,7 +476,7 @@ export function App() {
         <footer className="hints">
           <span><kbd>↑↓</kbd> {tr("hint_move")}</span>
           <span><kbd>↵</kbd> {tr("hint_paste")}</span>
-          <span><kbd>⌘1-9</kbd> {tr("hint_quick")}</span>
+          <span><kbd>{os === "macos" ? "⌘" : "Ctrl"} 1-9</kbd> {tr("hint_quick")}</span>
           <span><kbd>Esc</kbd> {tr("hint_close")}</span>
         </footer>
       )}
@@ -678,6 +690,7 @@ function Settings({
   refresh: () => void;
 }) {
   const [hotkey, setHotkey] = useState("");
+  const [activeHotkey, setActiveHotkey] = useState<string | null>(null);
   const [hotkeyOk, setHotkeyOk] = useState(true);
   const [apps, setApps] = useState<string[]>([]);
   const [newApp, setNewApp] = useState("");
@@ -701,6 +714,7 @@ function Settings({
       setMaxItems(c.max_items?.toString() ?? "");
       setRetentionDays(c.retention_days?.toString() ?? "");
     });
+    invoke<string | null>("active_hotkey").then(setActiveHotkey).catch(() => {});
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
     invoke<boolean>("get_paused").then(setPaused).catch(() => {});
     invoke<boolean>("pin_is_set").then(setPinSet).catch(() => {});
@@ -731,7 +745,8 @@ function Settings({
   async function applyHotkey(accel: string) {
     try {
       const active = await invoke<string>("set_hotkey", { accel });
-      setHotkey(active);
+      setHotkey(accel);
+      setActiveHotkey(active);
       flash(`${tr("hotkey_label")}: ${prettyAccel(active, os)}`);
     } catch (e) {
       flash(`${tr("hotkey_label")}: ${e}`);
@@ -877,7 +892,13 @@ function Settings({
                       }}
                     />
                   ) : (
-                    <span className="hk-display">{hotkey ? prettyAccel(hotkey, os) : tr("hotkey_auto")}</span>
+                    <span className="hk-display">
+                      {hotkey
+                        ? prettyAccel(hotkey, os)
+                        : activeHotkey
+                          ? `${prettyAccel(activeHotkey, os)} · ${tr("hotkey_auto")}`
+                          : tr("hotkey_auto")}
+                    </span>
                   )}
                   <button className="chip" onClick={() => setRecording(true)}>{tr("hotkey_record")}</button>
                   <button className="chip" onClick={() => applyHotkey("")}>{tr("hotkey_auto")}</button>

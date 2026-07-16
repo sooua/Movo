@@ -45,6 +45,19 @@ struct CaptureGate(Arc<std::sync::atomic::AtomicBool>);
 /// stores at most one permit, so a flurry of copies collapses to one extra sync.
 struct SyncTrigger(Arc<tokio::sync::Notify>);
 
+/// The overlay-summon hotkey actually registered — which may be an auto-probed
+/// fallback when the user hasn't set one. Stored so the settings UI can show the
+/// real chord instead of just "Auto".
+struct ActiveHotkey(std::sync::Mutex<Option<String>>);
+
+/// Handles to the tray menu items, so the frontend can relabel them in the
+/// user's language (the tray is built in Rust before the UI knows the locale).
+struct TrayItems {
+    show: tauri::menu::MenuItem<tauri::Wry>,
+    pause: tauri::menu::CheckMenuItem<tauri::Wry>,
+    quit: tauri::menu::MenuItem<tauri::Wry>,
+}
+
 /// Place an item back on the system clipboard — text or image. Returns an error
 /// only if the item has neither payload.
 fn place_on_clipboard(id: &str, store: &Store) -> Result<(), String> {
@@ -402,6 +415,7 @@ fn set_hotkey(
     app: tauri::AppHandle,
     accel: String,
     settings: State<Arc<Settings>>,
+    active_hotkey: State<ActiveHotkey>,
 ) -> Result<String, String> {
     let pref = accel.trim();
     let active = register_overlay_hotkey(&app, if pref.is_empty() { None } else { Some(pref) })
@@ -409,6 +423,7 @@ fn set_hotkey(
     let mut cfg = settings.get();
     cfg.hotkey = if pref.is_empty() { None } else { Some(pref.to_string()) };
     settings.set(cfg).map_err(|e| e.to_string())?;
+    *active_hotkey.0.lock().expect("active hotkey mutex poisoned") = Some(active.clone());
     Ok(active)
 }
 
@@ -416,6 +431,23 @@ fn set_hotkey(
 #[tauri::command]
 fn platform() -> String {
     std::env::consts::OS.to_string()
+}
+
+/// The overlay-summon hotkey currently registered (the auto-probed fallback when
+/// none is configured), so Settings can show the real chord.
+#[tauri::command]
+fn active_hotkey(state: State<ActiveHotkey>) -> Option<String> {
+    state.0.lock().expect("active hotkey mutex poisoned").clone()
+}
+
+/// Relabel the tray menu in the user's language. The frontend owns the
+/// translations and pushes them on load and whenever the language changes; the
+/// tray itself is built in Rust before the UI locale is known.
+#[tauri::command]
+fn set_tray_labels(show: String, pause: String, quit: String, items: State<TrayItems>) {
+    let _ = items.show.set_text(show);
+    let _ = items.pause.set_text(pause);
+    let _ = items.quit.set_text(quit);
 }
 
 // macOS requires Accessibility permission for our synthesized paste keystroke
@@ -487,10 +519,12 @@ pub fn run() {
             // frontend capability needed); the user's configured chord first,
             // then fallbacks. Re-registered live by the `set_hotkey` command.
             let configured = settings.get().hotkey;
-            match register_overlay_hotkey(app.handle(), configured.as_deref()) {
+            let active = register_overlay_hotkey(app.handle(), configured.as_deref());
+            match &active {
                 Some(h) => eprintln!("[movo] overlay hotkey: {h}"),
                 None => eprintln!("[movo] no hotkey could be registered (all candidates taken)"),
             }
+            app.manage(ActiveHotkey(std::sync::Mutex::new(active)));
 
             // Closing the window hides it to the tray instead of quitting — the
             // tray "Quit" is the only real exit (the app keeps watching the
@@ -513,6 +547,12 @@ pub fn run() {
                 app, "pause", "Pause capture", true, false, None::<&str>,
             )?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            // Managed so the frontend can relabel them once it knows the locale.
+            app.manage(TrayItems {
+                show: show.clone(),
+                pause: pause.clone(),
+                quit: quit.clone(),
+            });
             let menu = Menu::with_items(app, &[&show, &pause, &quit])?;
             let mut tray = TrayIconBuilder::new()
                 .tooltip("Movo")
@@ -692,6 +732,8 @@ pub fn run() {
             db_size,
             accessibility_trusted,
             open_accessibility_settings,
+            active_hotkey,
+            set_tray_labels,
             copy_item,
             paste_item,
             hide_overlay,
