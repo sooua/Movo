@@ -17,7 +17,7 @@ milestone is local only.)
 Tauri 2 · Rust · React + TypeScript + Vite · SQLite (bundled).
 
 ```
-crates/clipboard   platform clipboard capture (arboard + per-OS change counter)
+crates/clipboard   platform clipboard capture (clipboard-rs + per-OS change counter)
 crates/store       SQLite history + dedup
 apps/desktop       Tauri shell + React overlay
 ```

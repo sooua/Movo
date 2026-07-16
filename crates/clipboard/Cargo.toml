@@ -6,10 +6,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-arboard = "3.4"
+# Cross-platform clipboard: text, image (PNG), HTML, RTF, and file lists.
+# Replaced arboard (text/image only) to support rich-text + file capture.
+clipboard-rs = "0.3"
 sha2 = "0.10"
 unicode-normalization = "0.1"
-image = { version = "0.25", default-features = false, features = ["png"] }
 regex = "1"
 
 [target.'cfg(windows)'.dependencies]

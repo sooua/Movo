@@ -16,7 +16,10 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use clipboard_rs::{
+    common::RustImage, Clipboard, ClipboardContext, ContentFormat, RustImageData,
+};
 
 pub use content::{ClipItem, ClipKind};
 pub use sensitive::{classify, Sensitivity};
@@ -38,16 +41,25 @@ static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 /// over image. Returns `None` for empty/blank/unsupported content.
 pub fn read_current() -> Result<Option<ClipItem>> {
     let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cb = arboard::Clipboard::new()?;
-    if let Ok(text) = cb.get_text() {
-        if let Some(item) = ClipItem::from_text(&text) {
-            return Ok(Some(item));
+    let ctx = ClipboardContext::new().map_err(|e| anyhow!("clipboard open: {e}"))?;
+    if ctx.has(ContentFormat::Text) {
+        if let Ok(text) = ctx.get_text() {
+            if let Some(item) = ClipItem::from_text(&text) {
+                return Ok(Some(item));
+            }
         }
     }
-    if let Ok(img) = cb.get_image() {
-        return Ok(Some(ClipItem::from_rgba(
-            img.width, img.height, &img.bytes,
-        )?));
+    if ctx.has(ContentFormat::Image) {
+        if let Ok(img) = ctx.get_image() {
+            let (w, h) = img.get_size();
+            if let Ok(png) = img.to_png() {
+                return Ok(Some(ClipItem::from_png(
+                    png.get_bytes().to_vec(),
+                    w as usize,
+                    h as usize,
+                )));
+            }
+        }
     }
     Ok(None)
 }
@@ -55,37 +67,35 @@ pub fn read_current() -> Result<Option<ClipItem>> {
 /// Write text back to the system clipboard.
 pub fn write_text(text: &str) -> Result<()> {
     let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    arboard::Clipboard::new()?.set_text(text.to_owned())?;
-    Ok(())
+    let ctx = ClipboardContext::new().map_err(|e| anyhow!("clipboard open: {e}"))?;
+    ctx.set_text(text.to_owned())
+        .map_err(|e| anyhow!("set_text: {e}"))
 }
 
-/// Write a stored PNG image back to the system clipboard. Decodes the PNG to the
-/// RGBA8 buffer arboard expects.
+/// Write a stored PNG image back to the system clipboard. clipboard-rs decodes
+/// the PNG internally, so no manual RGBA conversion is needed.
 ///
 /// Retries on Windows error 1418 ("thread does not have a clipboard open"):
 /// `set_image` writes several formats and can transiently lose the clipboard to
 /// another holder (e.g. our own poll watcher). A few short retries clear it.
 pub fn write_image(png: &[u8]) -> Result<()> {
-    let img = image::load_from_memory(png)?.to_rgba8();
-    let (width, height) = img.dimensions();
-    let raw = img.into_raw();
     let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut last_err = None;
     for attempt in 0..6 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
-        let data = arboard::ImageData {
-            width: width as usize,
-            height: height as usize,
-            bytes: std::borrow::Cow::Borrowed(&raw),
+        // Rebuild the image per attempt: set_image consumes it.
+        let img = match RustImageData::from_bytes(png) {
+            Ok(i) => i,
+            Err(e) => return Err(anyhow!("decode png: {e}")),
         };
-        match arboard::Clipboard::new().and_then(|mut cb| cb.set_image(data)) {
+        match ClipboardContext::new().and_then(|ctx| ctx.set_image(img)) {
             Ok(()) => return Ok(()),
             Err(e) => last_err = Some(e),
         }
     }
-    Err(anyhow::anyhow!(
+    Err(anyhow!(
         "clipboard set_image failed after retries: {}",
         last_err.expect("loop ran at least once")
     ))

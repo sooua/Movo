@@ -1,6 +1,5 @@
 //! Clipboard content model: normalization, kind detection, content hashing.
 
-use anyhow::Result;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
@@ -57,18 +56,10 @@ impl ClipItem {
         }
     }
 
-    /// Build an image item from raw RGBA8 pixels (as arboard returns them),
-    /// re-encoded to PNG for stable storage.
-    pub fn from_rgba(width: usize, height: usize, rgba: &[u8]) -> Result<Self> {
-        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png).write_image(
-            rgba,
-            width as u32,
-            height as u32,
-            ExtendedColorType::Rgba8,
-        )?;
-        Ok(ClipItem::Image { png, width, height })
+    /// Build an image item from PNG bytes (as clipboard-rs returns via
+    /// `RustImage::to_png`). Stored as-is — no re-encoding.
+    pub fn from_png(png: Vec<u8>, width: usize, height: usize) -> Self {
+        ClipItem::Image { png, width, height }
     }
 
     /// Stable content fingerprint. Dedup key is `kind + normalized content`.
