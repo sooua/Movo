@@ -15,7 +15,6 @@ import {
   Star,
   Trash2,
   CornerDownLeft,
-  Check,
 } from "lucide-react";
 
 interface Item {
@@ -548,99 +547,156 @@ function Settings({
 
         <div className="set-pane">
           {cat === "general" && (
-            <>
-              <label className="set-label">{tr("language")}</label>
-              <div className="filters">
-                <button className={lang === "en" ? "chip active" : "chip"} onClick={() => onLang("en")}>English</button>
-                <button className={lang === "zh" ? "chip active" : "chip"} onClick={() => onLang("zh")}>简体中文</button>
+            <div className="set-group">
+              <h3 className="set-group-h">{tr("nav_general")}</h3>
+              <div className="set-row">
+                <div className="set-row-label">
+                  <span className="set-row-title">{tr("language")}</span>
+                </div>
+                <div className="set-row-ctl">
+                  <button className={lang === "en" ? "chip active" : "chip"} onClick={() => onLang("en")}>English</button>
+                  <button className={lang === "zh" ? "chip active" : "chip"} onClick={() => onLang("zh")}>简体中文</button>
+                </div>
               </div>
-              <label className="set-label">{tr("hotkey_label")}</label>
-              <div className="hk-row">
-                {recording ? (
-                  <input
-                    className="search hk-capture"
-                    autoFocus
-                    readOnly
-                    placeholder={tr("hotkey_press")}
-                    onBlur={() => setRecording(false)}
-                    onKeyDown={(e) => {
-                      e.preventDefault();
-                      const a = accelFromEvent(e);
-                      if (a) applyHotkey(a);
-                    }}
-                  />
-                ) : (
-                  <span className="hk-display">{hotkey ? prettyAccel(hotkey, os) : tr("hotkey_auto")}</span>
-                )}
-                <button className="chip" onClick={() => setRecording(true)}>{tr("hotkey_record")}</button>
-                <button className="chip" onClick={() => applyHotkey("")}>{tr("hotkey_auto")}</button>
+              <div className="set-row stack">
+                <div className="set-row-label">
+                  <span className="set-row-title">{tr("hotkey_label")}</span>
+                </div>
+                <div className="set-row-ctl hk-row">
+                  {recording ? (
+                    <input
+                      className="search hk-capture"
+                      autoFocus
+                      readOnly
+                      placeholder={tr("hotkey_press")}
+                      onBlur={() => setRecording(false)}
+                      onKeyDown={(e) => {
+                        e.preventDefault();
+                        const a = accelFromEvent(e);
+                        if (a) applyHotkey(a);
+                      }}
+                    />
+                  ) : (
+                    <span className="hk-display">{hotkey ? prettyAccel(hotkey, os) : tr("hotkey_auto")}</span>
+                  )}
+                  <button className="chip" onClick={() => setRecording(true)}>{tr("hotkey_record")}</button>
+                  <button className="chip" onClick={() => applyHotkey("")}>{tr("hotkey_auto")}</button>
+                </div>
               </div>
-              <button className={autostart ? "chip active" : "chip"} onClick={toggleAutostart}>
-                {autostart && <Check size={13} className="chip-icon" />}
-                {tr("launch_login")}
-              </button>
-            </>
+              <div className="set-row">
+                <div className="set-row-label">
+                  <span className="set-row-title">{tr("launch_login")}</span>
+                </div>
+                <div className="set-row-ctl">
+                  <label className="switch">
+                    <input type="checkbox" role="switch" checked={autostart} onChange={toggleAutostart} />
+                    <span className="track" />
+                  </label>
+                </div>
+              </div>
+            </div>
           )}
 
           {cat === "history" && (
             <>
-              <label className="set-label">{tr("retention_label")}</label>
-              <div className="excl-add">
-                <input
-                  className="search"
-                  type="number"
-                  min="1"
-                  value={maxItems}
-                  placeholder={tr("max_items")}
-                  onChange={(e) => setMaxItems(e.target.value)}
-                />
-                <input
-                  className="search"
-                  type="number"
-                  min="1"
-                  value={retentionDays}
-                  placeholder={tr("keep_days")}
-                  onChange={(e) => setRetentionDays(e.target.value)}
-                />
+              <div className="set-group">
+                <h3 className="set-group-h">{tr("retention_label")}</h3>
+                <div className="set-row">
+                  <div className="set-row-label">
+                    <span className="set-row-title">{tr("max_items")}</span>
+                  </div>
+                  <div className="set-row-ctl">
+                    <input
+                      className="search"
+                      type="number"
+                      min="1"
+                      value={maxItems}
+                      placeholder={tr("max_items")}
+                      onChange={(e) => setMaxItems(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="set-row">
+                  <div className="set-row-label">
+                    <span className="set-row-title">{tr("keep_days")}</span>
+                  </div>
+                  <div className="set-row-ctl">
+                    <input
+                      className="search"
+                      type="number"
+                      min="1"
+                      value={retentionDays}
+                      placeholder={tr("keep_days")}
+                      onChange={(e) => setRetentionDays(e.target.value)}
+                    />
+                  </div>
+                </div>
               </div>
-              <button
-                className={confirmClear ? "chip active" : "chip"}
-                onClick={clearHistory}
-                onMouseLeave={() => setConfirmClear(false)}
-              >
-                {confirmClear ? tr("clear_confirm") : tr("clear_history")}
-              </button>
-              <button
-                className={confirmAll ? "chip active" : "chip"}
-                onClick={clearAll}
-                onMouseLeave={() => setConfirmAll(false)}
-              >
-                {confirmAll ? tr("clear_confirm") : tr("clear_all")}
-              </button>
-              <button className="chip" onClick={exportHistory}>{tr("export")}</button>
-              <label className="set-label">{tr("excluded_label")}</label>
-              <ul className="excl">
-                {apps.length === 0 && <li className="empty">{tr("none")}</li>}
-                {apps.map((a) => (
-                  <li key={a} className="row">
-                    <span className="preview">{a}</span>
-                    <button className="act" title={tr("remove")} onClick={() => setApps(apps.filter((x) => x !== a))}>
-                      <X size={14} />
+
+              <div className="set-group">
+                <div className="set-row">
+                  <div className="set-row-label">
+                    <span className="set-row-title">{tr("clear_history")}</span>
+                  </div>
+                  <div className="set-row-ctl">
+                    <button
+                      className={confirmClear ? "chip active" : "chip"}
+                      onClick={clearHistory}
+                      onMouseLeave={() => setConfirmClear(false)}
+                    >
+                      {confirmClear ? tr("clear_confirm") : tr("do_clear")}
                     </button>
-                  </li>
-                ))}
-              </ul>
-              <div className="excl-add">
-                <input
-                  className="search"
-                  value={newApp}
-                  placeholder={tr("app_placeholder")}
-                  onChange={(e) => setNewApp(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") addApp();
-                  }}
-                />
-                <button className="chip" onClick={addApp}>{tr("add")}</button>
+                  </div>
+                </div>
+                <div className="set-row">
+                  <div className="set-row-label">
+                    <span className="set-row-title">{tr("clear_all")}</span>
+                  </div>
+                  <div className="set-row-ctl">
+                    <button
+                      className={confirmAll ? "chip active" : "chip"}
+                      onClick={clearAll}
+                      onMouseLeave={() => setConfirmAll(false)}
+                    >
+                      {confirmAll ? tr("clear_confirm") : tr("do_clear")}
+                    </button>
+                  </div>
+                </div>
+                <div className="set-row">
+                  <div className="set-row-label">
+                    <span className="set-row-title">{tr("export")}</span>
+                  </div>
+                  <div className="set-row-ctl">
+                    <button className="chip" onClick={exportHistory}>{tr("do_export")}</button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="set-group">
+                <h3 className="set-group-h">{tr("excluded_label")}</h3>
+                <ul className="excl">
+                  {apps.length === 0 && <li className="empty">{tr("none")}</li>}
+                  {apps.map((a) => (
+                    <li key={a} className="row">
+                      <span className="preview">{a}</span>
+                      <button className="act" title={tr("remove")} onClick={() => setApps(apps.filter((x) => x !== a))}>
+                        <X size={14} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <div className="excl-add">
+                  <input
+                    className="search"
+                    value={newApp}
+                    placeholder={tr("app_placeholder")}
+                    onChange={(e) => setNewApp(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") addApp();
+                    }}
+                  />
+                  <button className="chip" onClick={addApp}>{tr("add")}</button>
+                </div>
               </div>
             </>
           )}
@@ -723,10 +779,10 @@ function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => 
   }
 
   return (
-    <div className="devices">
-      <label className="set-label">
+    <div className="set-group devices">
+      <h3 className="set-group-h">
         {tr("devices")}{info ? ` — ${tr("this_device")}: ${info.name} (${tr("epoch")} ${info.epoch})` : ""}
-      </label>
+      </h3>
       <ul className="excl">
         {devices.length === 0 && <li className="empty">{tr("no_devices")}</li>}
         {devices.map((d) => (
