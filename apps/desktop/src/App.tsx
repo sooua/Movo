@@ -1157,7 +1157,7 @@ function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => 
   return (
     <div className="set-group devices">
       <h3 className="set-group-h">
-        {tr("devices")}{info ? ` — ${tr("this_device")}: ${info.name} (${tr("epoch")} ${info.epoch})` : ""}
+        {tr("devices")}{info ? ` — ${tr("this_device")}: ${info.name}` : ""}
       </h3>
       <ul className="excl">
         {devices.length === 0 && <li className="empty">{tr("no_devices")}</li>}
