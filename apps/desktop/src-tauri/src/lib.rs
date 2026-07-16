@@ -11,7 +11,7 @@ use config::{Config, Settings};
 use movo_clipboard::{Sensitivity, Watcher};
 use movo_store::{Record, Store};
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, State, WebviewWindow, WindowEvent,
 };
@@ -33,6 +33,11 @@ const HOTKEY_CANDIDATES: &[&str] = &[
     "CommandOrControl+Shift+Y",
     "CommandOrControl+Alt+Backslash",
 ];
+
+/// Runtime capture switch. `true` = paused: the watcher drops everything.
+/// Not persisted — the app always boots capturing so history never silently
+/// stops after a restart.
+struct CaptureGate(Arc<std::sync::atomic::AtomicBool>);
 
 /// Place an item back on the system clipboard — text or image. Returns an error
 /// only if the item has neither payload.
@@ -105,6 +110,17 @@ fn minimize_window(app: tauri::AppHandle) {
 #[tauri::command]
 fn delete_item(id: String, store: State<Arc<Store>>) -> Result<(), String> {
     store.delete(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_paused(gate: State<CaptureGate>) -> bool {
+    gate.0.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn set_paused(paused: bool, gate: State<CaptureGate>, app: tauri::AppHandle) {
+    gate.0.store(paused, std::sync::atomic::Ordering::Relaxed);
+    let _ = app.emit("capture-paused", paused);
 }
 
 #[tauri::command]
@@ -320,6 +336,11 @@ pub fn run() {
             let settings = Arc::new(Settings::load(&dir));
             app.manage(settings.clone());
 
+            // Runtime capture pause switch — shared with the watcher and toggled
+            // from the tray / settings. Starts active (not persisted).
+            let capture_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            app.manage(CaptureGate(capture_gate.clone()));
+
             // Global hotkey → toggle overlay. Registered on the Rust side (no
             // frontend capability needed); the user's configured chord first,
             // then fallbacks. Re-registered live by the `set_hotkey` command.
@@ -346,21 +367,34 @@ pub fn run() {
             // with no taskbar entry). Left-click toggles the overlay; the menu
             // offers explicit Show / Quit.
             let show = MenuItem::with_id(app, "show", "Show Movo", true, None::<&str>)?;
+            let pause = CheckMenuItem::with_id(
+                app, "pause", "Pause capture", true, false, None::<&str>,
+            )?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &pause, &quit])?;
             let mut tray = TrayIconBuilder::new()
                 .tooltip("Movo")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                .on_menu_event({
+                    let gate = capture_gate.clone();
+                    let pause_item = pause.clone();
+                    move |app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
                         }
+                        "pause" => {
+                            let paused = !gate.load(std::sync::atomic::Ordering::Relaxed);
+                            gate.store(paused, std::sync::atomic::Ordering::Relaxed);
+                            let _ = pause_item.set_checked(paused);
+                            let _ = app.emit("capture-paused", paused);
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
                     }
-                    "quit" => app.exit(0),
-                    _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -435,6 +469,10 @@ pub fn run() {
             let handle = app.handle().clone();
             let watch_settings = settings.clone();
             let watcher = Watcher::spawn(move |item, source| {
+                // Capture paused from the tray/settings: drop everything.
+                if capture_gate.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 // Privacy gate 1: drop anything from excluded apps — built-in
                 // password-manager defaults plus the user's configured list —
                 // before it ever touches the store.
@@ -495,6 +533,8 @@ pub fn run() {
             platform,
             get_autostart,
             set_autostart,
+            get_paused,
+            set_paused,
             pairing::sync_info,
             pairing::list_devices,
             pairing::pairing_start,

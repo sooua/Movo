@@ -122,6 +122,17 @@ body {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
+.pause-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ivory);
+  font-size: 12px;
+}
 .win-controls {
   display: flex;
   align-items: center;

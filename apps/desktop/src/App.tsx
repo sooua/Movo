@@ -16,6 +16,7 @@ import {
   Trash2,
   CornerDownLeft,
   RefreshCw,
+  Pause as PauseIcon,
 } from "lucide-react";
 
 interface Item {
@@ -133,6 +134,7 @@ export function App() {
   const [lang, setLang] = useState<Lang>(loadLang());
   const [theme, setTheme] = useState<Theme>(loadTheme());
   const [deviceCount, setDeviceCount] = useState(0);
+  const [paused, setPaused] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   // Last item the user explicitly selected, by id — lets selection survive a
   // background re-capture reordering the list (#8) instead of jumping.
@@ -158,9 +160,11 @@ export function App() {
 
   useEffect(() => {
     refreshDevices();
+    invoke<boolean>("get_paused").then(setPaused).catch(() => {});
     const uns = [
       listen("clip-added", () => setTick((n) => n + 1)),
       listen("device-paired", refreshDevices),
+      listen<boolean>("capture-paused", (e) => setPaused(e.payload)),
       listen("overlay-shown", () => {
         setQuery("");
         setFilter("all");
@@ -277,6 +281,11 @@ export function App() {
         <span className="count" data-tauri-drag-region>
           {visible.length} {tr("items")}
         </span>
+        {paused && (
+          <span className="pause-badge" title={tr("paused")} data-tauri-drag-region>
+            <PauseIcon size={12} /> {tr("paused")}
+          </span>
+        )}
         {deviceCount > 0 && (
           <span className="sync-badge" title={`${deviceCount} ${tr("nav_devices")}`} data-tauri-drag-region>
             <RefreshCw size={12} /> {deviceCount}
@@ -449,6 +458,7 @@ function Settings({
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
   const [autostart, setAutostart] = useState(false);
+  const [paused, setPaused] = useState(false);
   const [cat, setCat] = useState<"general" | "history" | "devices">("general");
   const [os, setOs] = useState("windows");
   const [recording, setRecording] = useState(false);
@@ -461,8 +471,15 @@ function Settings({
       setRetentionDays(c.retention_days?.toString() ?? "");
     });
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
+    invoke<boolean>("get_paused").then(setPaused).catch(() => {});
     invoke<string>("platform").then(setOs).catch(() => {});
   }, []);
+
+  async function togglePaused() {
+    const next = !paused;
+    setPaused(next);
+    invoke("set_paused", { paused: next }).catch(() => setPaused(!next));
+  }
 
   async function applyHotkey(accel: string) {
     try {
@@ -626,6 +643,18 @@ function Settings({
                 <div className="set-row-ctl">
                   <label className="switch">
                     <input type="checkbox" role="switch" checked={autostart} onChange={toggleAutostart} />
+                    <span className="track" />
+                  </label>
+                </div>
+              </div>
+              <div className="set-row">
+                <div className="set-row-label">
+                  <span className="set-row-title">{tr("pause_capture")}</span>
+                  <span className="set-row-desc">{tr("pause_capture_desc")}</span>
+                </div>
+                <div className="set-row-ctl">
+                  <label className="switch">
+                    <input type="checkbox" role="switch" checked={paused} onChange={togglePaused} />
                     <span className="track" />
                   </label>
                 </div>
