@@ -33,7 +33,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": false,
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -43,9 +43,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "TODO_RUN_tauri_signer_generate_AND_PASTE_PUBLIC_KEY_HERE",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVCMTJGN0I5QjcwOUQyQjMKUldTejBnbTN1ZmNTNnlYNEZ1YXRBNnhZNFVGUHpzNmRKN3R6VDR0c2g2TjhqTHVkNzBkNEpoVUoK",
       "endpoints": [
-        "https://github.com/OWNER/REPO/releases/latest/download/latest.json"
+        "https://github.com/sooua/Movo/releases/latest/download/latest.json"
       ]
     }
   }
