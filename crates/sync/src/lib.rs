@@ -1,6 +1,5 @@
-//! Cross-network peer sync for Movo phase 5. An [`iroh`] QUIC node exchanges the
-//! encrypted record log with another device over a single bidirectional stream,
-//! reachable from any network via n0 relays + DNS discovery (mDNS on the LAN).
+//! LAN peer sync for Movo phase 5, step 3. An [`iroh`] QUIC node exchanges the
+//! encrypted record log with another device over a single bidirectional stream.
 //!
 //! Protocol (pull-flavoured, but both directions converge in one round trip):
 //!   1. dialer opens a bi-stream and pushes every local row newer than its
@@ -29,7 +28,7 @@ use std::{
 
 use anyhow::Result;
 use iroh::{
-    endpoint::{presets, Incoming, RecvStream, SendStream},
+    endpoint::{presets, Incoming, RecvStream, RelayMode, SendStream},
     Endpoint, EndpointAddr, EndpointId, SecretKey,
 };
 use movo_store::{Store, SyncRow};
@@ -65,26 +64,19 @@ pub struct SyncNode {
 }
 
 impl SyncNode {
-    /// Bind an iroh endpoint on `sk`, enable relay + global and LAN discovery,
-    /// and start the background accept loop. `store` and `group_key` are shared
-    /// with every peer exchange; the key is behind a mutex so the app can rotate
-    /// it live.
+    /// Bind an iroh endpoint on `sk`, enable LAN mDNS discovery, and start the
+    /// background accept loop. `store` and `group_key` are shared with every peer
+    /// exchange; the key is behind a mutex so the app can rotate it live.
     pub async fn spawn(sk: SecretKey, store: Arc<Store>, keys: Arc<KeyState>) -> Result<Self> {
-        // `presets::N0` bundles cross-network reachability: n0's public relays
-        // (NAT holepunch + fallback) plus pkarr/DNS discovery (publish + resolve
-        // node-id ↔ address globally), so we can dial a peer by id from any
-        // network. Payloads are E2E-encrypted (XChaCha20 + age), so relays and
-        // the DNS server see only ciphertext and routing metadata (node ids,
-        // ip/relay addrs) — never clipboard content.
-        // ponytail: depends on n0's free public infra; swap in a self-hosted
-        // relay + pkarr server (RelayMode::Custom) if that dependency matters.
+        // RelayMode::Disabled: LAN-only, no third-party relay (phase-5 decision).
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(sk)
             .alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
             .bind()
             .await?;
-        // Add mDNS on top as a same-LAN fast path: resolves peers directly
-        // without a relay round-trip when both devices are on the local network.
+        // mDNS local-network address lookup: publishes our node id ↔ address and
+        // resolves peers' node ids, so we can dial by id alone on the LAN.
         match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(endpoint.id()) {
             Ok(mdns) => {
                 if let Ok(services) = endpoint.address_lookup() {
@@ -124,14 +116,14 @@ impl SyncNode {
     }
 
     /// This node's durable iroh node id, as a string — exchanged during pairing
-    /// so peers can dial us by id via discovery (DNS globally, mDNS on the LAN).
+    /// so peers can dial us by id via mDNS.
     pub fn endpoint_id(&self) -> String {
         self.endpoint.id().to_string()
     }
 
-    /// Dial a peer by its durable node id string and run one exchange. Discovery
-    /// (DNS globally, mDNS on the LAN) resolves the address; a peer that isn't
-    /// currently reachable errors and is skipped by the caller's loop.
+    /// Dial a peer by its durable node id string and run one exchange. mDNS
+    /// resolves the address; a peer that isn't currently reachable errors and is
+    /// skipped by the caller's loop.
     pub async fn sync_peer(&self, endpoint_id: &str) -> Result<()> {
         let id: EndpointId = endpoint_id
             .parse()
