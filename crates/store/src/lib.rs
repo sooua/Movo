@@ -180,14 +180,18 @@ impl Store {
             ClipItem::Image { png, .. } => Some(png.as_slice()),
             _ => None,
         };
+        // Files store their newline-joined paths in the plain-text column, so
+        // they paste back and search on full paths.
+        let files_joined = item.files_joined();
+        let plain: Option<&str> = files_joined.as_deref().or_else(|| item.plain_text());
         conn.execute(
             "INSERT INTO clipboard_content (item_id, plain_text, image_png, html) \
              VALUES (?1, ?2, ?3, ?4)",
-            params![id, item.plain_text(), image, item.html()],
+            params![id, plain, image, item.html()],
         )?;
         conn.execute(
             "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
-            params![id, fts_body(item.preview(), item.plain_text())],
+            params![id, fts_body(item.preview(), plain)],
         )?;
         fetch(&conn, &id)
     }
@@ -259,6 +263,27 @@ impl Store {
             .optional()?
             .flatten();
         Ok(text)
+    }
+
+    /// File paths for a file item (split from the newline-joined plain text),
+    /// or `None` if this item isn't a file item. Used to re-offer the file list
+    /// on paste-back.
+    pub fn files(&self, id: &str) -> Result<Option<Vec<String>>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT i.kind, c.plain_text FROM clipboard_items i \
+                 JOIN clipboard_content c ON c.item_id = i.id WHERE i.id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((kind, Some(text))) if kind == "files" => {
+                Some(text.split('\n').map(str::to_string).collect())
+            }
+            _ => None,
+        })
     }
 
     /// HTML payload for a rich-text item, if any (for formatted paste-back).
@@ -913,6 +938,25 @@ mod tests {
             .unwrap();
         assert!(!t.has_html);
         assert!(s.html(&t.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn files_store_and_paste_roundtrip() {
+        let s = mem();
+        let item =
+            ClipItem::from_files(vec!["C:\\a\\x.txt".into(), "C:\\b\\y.png".into()]).unwrap();
+        let r = s.insert(&item, None, false, "").unwrap();
+        assert_eq!(r.kind, "files");
+        assert!(r.preview_text.contains("x.txt"), "preview shows basenames");
+        let files = s.files(&r.id).unwrap().unwrap();
+        assert_eq!(files, vec!["C:\\a\\x.txt".to_string(), "C:\\b\\y.png".into()]);
+        // Full paths are searchable via FTS.
+        assert_eq!(s.search("y.png", 100).unwrap().len(), 1);
+        // A non-file item yields None from files().
+        let t = s
+            .insert(&ClipItem::from_text("plain").unwrap(), None, false, "")
+            .unwrap();
+        assert!(s.files(&t.id).unwrap().is_none());
     }
 
     #[test]

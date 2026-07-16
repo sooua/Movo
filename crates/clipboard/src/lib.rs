@@ -61,6 +61,15 @@ pub fn read_current() -> Result<Option<ClipItem>> {
             }
         }
     }
+    // Copied files (CF_HDROP / file URLs). Before image: a file copy may also
+    // expose a thumbnail bitmap, but the file list is the useful payload.
+    if ctx.has(ContentFormat::Files) {
+        if let Ok(files) = ctx.get_files() {
+            if let Some(item) = ClipItem::from_files(files) {
+                return Ok(Some(item));
+            }
+        }
+    }
     if ctx.has(ContentFormat::Image) {
         if let Ok(img) = ctx.get_image() {
             let (w, h) = img.get_size();
@@ -95,6 +104,15 @@ pub fn write_html(html: &str, plain: &str) -> Result<()> {
         ClipboardContent::Text(plain.to_owned()),
     ])
     .map_err(|e| anyhow!("set html+text: {e}"))
+}
+
+/// Put a list of file paths back on the clipboard (CF_HDROP), so the user can
+/// paste the files into a file manager.
+pub fn write_files(paths: &[String]) -> Result<()> {
+    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = ClipboardContext::new().map_err(|e| anyhow!("clipboard open: {e}"))?;
+    ctx.set_files(paths.to_vec())
+        .map_err(|e| anyhow!("set_files: {e}"))
 }
 
 /// Write a stored PNG image back to the system clipboard. clipboard-rs decodes

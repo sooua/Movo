@@ -727,6 +727,25 @@ body {
 .meta-rich {
   color: var(--accent);
 }
+.file-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.file-list li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--fg);
+  word-break: break-all;
+}
+.file-list li svg {
+  flex: 0 0 auto;
+  color: var(--fg-3);
+}
 .chip-icon {
   vertical-align: -2px;
   margin-right: 3px;

@@ -9,6 +9,7 @@ pub enum ClipKind {
     Text,
     Url,
     Image,
+    Files,
 }
 
 impl ClipKind {
@@ -17,6 +18,7 @@ impl ClipKind {
             ClipKind::Text => "text",
             ClipKind::Url => "url",
             ClipKind::Image => "image",
+            ClipKind::Files => "files",
         }
     }
 }
@@ -39,6 +41,10 @@ pub enum ClipItem {
         width: usize,
         height: usize,
     },
+    /// Copied files (CF_HDROP / file URLs). Paths are stored newline-joined in
+    /// the plain-text payload so they index/search/preview like text; paste-back
+    /// splits them and re-offers the file list.
+    Files(Vec<String>),
 }
 
 impl ClipItem {
@@ -54,6 +60,30 @@ impl ClipItem {
                 }
             }
             ClipItem::Image { .. } => ClipKind::Image,
+            ClipItem::Files(_) => ClipKind::Files,
+        }
+    }
+
+    /// Copied file paths, if this is a file item.
+    pub fn files(&self) -> Option<&[String]> {
+        match self {
+            ClipItem::Files(paths) => Some(paths),
+            _ => None,
+        }
+    }
+
+    /// Build a file item from clipboard file paths/URLs. Returns `None` when the
+    /// list is empty.
+    pub fn from_files(paths: Vec<String>) -> Option<Self> {
+        let paths: Vec<String> = paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if paths.is_empty() {
+            None
+        } else {
+            Some(ClipItem::Files(paths))
         }
     }
 
@@ -107,6 +137,7 @@ impl ClipItem {
             ClipItem::Text(s) | ClipItem::Url(s) => h.update(dedup_norm(s).as_bytes()),
             ClipItem::Rich { plain, .. } => h.update(dedup_norm(plain).as_bytes()),
             ClipItem::Image { png, .. } => h.update(png),
+            ClipItem::Files(paths) => h.update(paths.join("\n").as_bytes()),
         }
         let digest = h.finalize();
         let mut out = String::with_capacity(64);
@@ -128,13 +159,32 @@ impl ClipItem {
                 p
             }
             ClipItem::Image { width, height, .. } => format!("Image {width}×{height}"),
+            ClipItem::Files(paths) => {
+                let names: Vec<&str> = paths.iter().map(|p| basename(p)).collect();
+                let joined = names.join(", ");
+                let mut p: String = joined.chars().take(200).collect();
+                if joined.chars().count() > 200 {
+                    p.push('…');
+                }
+                p
+            }
         }
     }
 
     pub fn plain_text(&self) -> Option<&str> {
         match self {
             ClipItem::Text(s) | ClipItem::Url(s) | ClipItem::Rich { plain: s, .. } => Some(s),
-            ClipItem::Image { .. } => None,
+            // Files store their newline-joined paths via `files_joined()` at
+            // insert time (can't borrow a temporary here).
+            ClipItem::Image { .. } | ClipItem::Files(_) => None,
+        }
+    }
+
+    /// Newline-joined file paths for storage/search (empty for non-file items).
+    pub fn files_joined(&self) -> Option<String> {
+        match self {
+            ClipItem::Files(paths) => Some(paths.join("\n")),
+            _ => None,
         }
     }
 }
@@ -149,6 +199,14 @@ pub fn normalize_text(s: &str) -> String {
 /// "abc" and "abc\n" collapse to one history entry.
 fn dedup_norm(s: &str) -> String {
     normalize_text(s).trim().to_string()
+}
+
+/// Last path segment of a file path (handles both `/` and `\` separators).
+fn basename(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
 }
 
 fn is_url(s: &str) -> bool {
@@ -191,6 +249,21 @@ mod tests {
         assert_eq!(rurl.kind(), ClipKind::Url);
         // Blank plain text → not captured.
         assert!(ClipItem::from_rich("<i></i>".into(), "  ").is_none());
+    }
+
+    #[test]
+    fn files_kind_preview_and_join() {
+        let f = ClipItem::from_files(vec!["/home/a/report.pdf".into(), "/tmp/b.png".into()]).unwrap();
+        assert_eq!(f.kind(), ClipKind::Files);
+        assert_eq!(f.files().unwrap().len(), 2);
+        // Preview is basenames only, not full paths.
+        assert!(f.preview().contains("report.pdf"));
+        assert!(!f.preview().contains("/home"));
+        // Stored/searched as newline-joined full paths.
+        assert_eq!(f.files_joined().unwrap(), "/home/a/report.pdf\n/tmp/b.png");
+        // Empty / whitespace-only lists are dropped.
+        assert!(ClipItem::from_files(vec![]).is_none());
+        assert!(ClipItem::from_files(vec!["  ".into()]).is_none());
     }
 
     #[test]

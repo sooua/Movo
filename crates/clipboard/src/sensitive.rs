@@ -29,7 +29,8 @@ pub fn classify(item: &ClipItem) -> Sensitivity {
         ClipItem::Text(s) | ClipItem::Url(s) | ClipItem::Rich { plain: s, .. } => s.as_str(),
         // ponytail: images aren't scanned yet. Add OCR/QR scanning only if a
         // real need shows up — it's expensive and out of scope for phase 4.
-        ClipItem::Image { .. } => return Sensitivity::Normal,
+        // File paths aren't secrets — stored as-is.
+        ClipItem::Image { .. } | ClipItem::Files(_) => return Sensitivity::Normal,
     };
 
     if is_private_key(text) {

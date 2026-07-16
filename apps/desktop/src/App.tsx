@@ -14,6 +14,7 @@ import {
   Type,
   Link2,
   Image as ImageIcon,
+  Files,
   Lock,
   Star,
   Pin,
@@ -27,7 +28,7 @@ import {
 interface Item {
   id: string;
   content_hash: string;
-  kind: "text" | "url" | "image";
+  kind: "text" | "url" | "image" | "files";
   preview_text: string;
   plain_text: string | null;
   has_image: boolean;
@@ -41,7 +42,7 @@ interface Item {
   updated_at: number;
 }
 
-type Filter = "all" | "text" | "url" | "image" | "favorite" | "key" | "password";
+type Filter = "all" | "text" | "url" | "image" | "files" | "favorite" | "key" | "password";
 type Theme = "light" | "dark";
 
 interface Config {
@@ -71,6 +72,7 @@ function KindIcon({ kind }: { kind: Item["kind"] }) {
   const p = { size: 15, className: "kicon" };
   if (kind === "url") return <Link2 {...p} />;
   if (kind === "image") return <ImageIcon {...p} />;
+  if (kind === "files") return <Files {...p} />;
   return <Type {...p} />;
 }
 
@@ -297,12 +299,13 @@ export function App() {
     }
   }
 
-  const filters: Filter[] = ["all", "text", "url", "image", "favorite", "key", "password"];
+  const filters: Filter[] = ["all", "text", "url", "image", "files", "favorite", "key", "password"];
   const filterLabel: Record<Filter, Key> = {
     all: "filter_all",
     text: "filter_text",
     url: "filter_url",
     image: "filter_image",
+    files: "filter_files",
     favorite: "filter_favorite",
     key: "filter_key",
     password: "filter_password",
@@ -464,7 +467,14 @@ function Detail({
   onDelete: (id: string) => void;
 }) {
   if (!item) return <div className="detail-empty">{tr("empty_detail")}</div>;
-  const kindKey: Key = item.kind === "url" ? "kind_url" : item.kind === "image" ? "kind_image" : "kind_text";
+  const kindKey: Key =
+    item.kind === "url"
+      ? "kind_url"
+      : item.kind === "image"
+        ? "kind_image"
+        : item.kind === "files"
+          ? "kind_files"
+          : "kind_text";
   return (
     <div className="detail">
       <div className="detail-meta">
@@ -484,6 +494,14 @@ function Detail({
       <div className="detail-body">
         {item.has_image ? (
           <ImagePreview id={item.id} />
+        ) : item.kind === "files" ? (
+          <ul className="file-list">
+            {(item.plain_text ?? "").split("\n").map((path, i) => (
+              <li key={i}>
+                <Files size={13} /> {path}
+              </li>
+            ))}
+          </ul>
         ) : (
           item.plain_text || item.preview_text
         )}
