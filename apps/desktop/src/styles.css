@@ -110,6 +110,18 @@ body {
   letter-spacing: 0.12px;
   flex: 1;
 }
+.sync-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--sel);
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .win-controls {
   display: flex;
   align-items: center;
@@ -285,6 +297,17 @@ body {
   max-height: 44px;
   max-width: 100%;
   border-radius: 8px;
+  display: block;
+}
+.preview-img {
+  display: flex;
+  align-items: center;
+}
+.row-thumb {
+  max-height: 28px;
+  max-width: 120px;
+  border-radius: 5px;
+  border: 1px solid var(--border-2);
   display: block;
 }
 .meta {

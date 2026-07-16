@@ -15,6 +15,7 @@ import {
   Star,
   Trash2,
   CornerDownLeft,
+  RefreshCw,
 } from "lucide-react";
 
 interface Item {
@@ -131,7 +132,11 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [lang, setLang] = useState<Lang>(loadLang());
   const [theme, setTheme] = useState<Theme>(loadTheme());
+  const [deviceCount, setDeviceCount] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
+  // Last item the user explicitly selected, by id — lets selection survive a
+  // background re-capture reordering the list (#8) instead of jumping.
+  const selectedIdRef = useRef<string | null>(null);
   const tr = (k: Key) => t(lang, k);
 
   useEffect(() => applyTheme(theme), [theme]);
@@ -148,13 +153,19 @@ export function App() {
     };
   }, [query, tick]);
 
+  const refreshDevices = () =>
+    invoke<DeviceRow[]>("list_devices").then((d) => setDeviceCount(d.length)).catch(() => {});
+
   useEffect(() => {
+    refreshDevices();
     const uns = [
       listen("clip-added", () => setTick((n) => n + 1)),
+      listen("device-paired", refreshDevices),
       listen("overlay-shown", () => {
         setQuery("");
         setFilter("all");
         setSelected(0);
+        selectedIdRef.current = null;
         setTick((n) => n + 1);
         searchRef.current?.focus();
       }),
@@ -175,6 +186,21 @@ export function App() {
   useEffect(() => {
     if (selected >= visible.length) setSelected(Math.max(0, visible.length - 1));
   }, [visible.length, selected]);
+
+  // After a list refetch (e.g. a new clip captured while browsing), keep the
+  // user's chosen item selected by id instead of letting the index slide.
+  useEffect(() => {
+    const id = selectedIdRef.current;
+    if (id == null) return;
+    const idx = visible.findIndex((v) => v.id === id);
+    if (idx >= 0) setSelected(idx);
+  }, [visible]);
+
+  // Move selection and remember which item it is (survives reorders).
+  function pick(i: number) {
+    setSelected(i);
+    selectedIdRef.current = visible[i]?.id ?? null;
+  }
 
   function flash(msg: string) {
     setNotice(msg);
@@ -212,10 +238,10 @@ export function App() {
     if (showSettings) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setSelected((s) => Math.min(visible.length - 1, s + 1));
+      pick(Math.min(visible.length - 1, selected + 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setSelected((s) => Math.max(0, s - 1));
+      pick(Math.max(0, selected - 1));
     } else if (e.key === "Enter") {
       const it = visible[selected];
       if (it) activate(it);
@@ -251,6 +277,11 @@ export function App() {
         <span className="count" data-tauri-drag-region>
           {visible.length} {tr("items")}
         </span>
+        {deviceCount > 0 && (
+          <span className="sync-badge" title={`${deviceCount} ${tr("nav_devices")}`} data-tauri-drag-region>
+            <RefreshCw size={12} /> {deviceCount}
+          </span>
+        )}
         <div className="win-controls">
           <button className="tbtn" title={tr("theme")} onClick={toggleTheme}>
             {theme === "dark" ? <Moon size={17} /> : <Sun size={17} />}
@@ -304,17 +335,19 @@ export function App() {
                 <li
                   key={it.id}
                   className={i === selected ? "row selected" : "row"}
-                  onMouseEnter={() => setSelected(i)}
-                  onClick={() => setSelected(i)}
+                  onMouseEnter={() => pick(i)}
+                  onClick={() => pick(i)}
                   onDoubleClick={() => activate(it)}
                 >
                   <span className={i < 9 ? "idx hot" : "idx"}>{i + 1}</span>
                   <span className="kind">
                     {it.is_sensitive ? <Lock size={15} className="kicon" /> : <KindIcon kind={it.kind} />}
                   </span>
-                  <span className="preview">
-                    {it.has_image ? tr("kind_image") : it.preview_text}
-                  </span>
+                  {it.has_image ? (
+                    <RowThumb id={it.id} tr={tr} />
+                  ) : (
+                    <span className="preview">{it.preview_text}</span>
+                  )}
                   <span className="meta">{relTime(it.updated_at)}</span>
                 </li>
               ))}
@@ -360,6 +393,9 @@ function Detail({
       <div className="detail-meta">
         <span>{tr(kindKey)}</span>
         {item.source_app && <span>· {item.source_app}</span>}
+        {!item.has_image && (
+          <span>· {(item.plain_text ?? item.preview_text).length} {tr("chars")}</span>
+        )}
         <span>· {relTime(item.updated_at)}</span>
         {item.is_sensitive && (
           <span className="meta-sensitive">
@@ -837,4 +873,19 @@ function ImagePreview({ id }: { id: string }) {
     invoke<string | null>("image_data", { id }).then(setSrc);
   }, [id]);
   return src ? <img className="thumb" src={src} alt="" /> : <span>image…</span>;
+}
+
+// Small inline thumbnail for image rows in the list (#3). ponytail: loads the
+// full PNG data-URL per image row (no separate thumb size) — fine at personal
+// scale; add a downscaled thumb column if histories with many images lag.
+function RowThumb({ id, tr }: { id: string; tr: (k: Key) => string }) {
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    invoke<string | null>("image_data", { id }).then(setSrc);
+  }, [id]);
+  return (
+    <span className="preview preview-img">
+      {src ? <img className="row-thumb" src={src} alt="" /> : tr("kind_image")}
+    </span>
+  );
 }
