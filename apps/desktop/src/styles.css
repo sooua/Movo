@@ -471,6 +471,21 @@ body {
 .gear {
   margin-left: 8px;
 }
+.ax-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 10px 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--sel);
+  border: 1px solid var(--accent);
+  font-size: 12px;
+}
+.ax-banner span {
+  flex: 1;
+  color: var(--fg);
+}
 .settings {
   display: flex;
   flex: 1;

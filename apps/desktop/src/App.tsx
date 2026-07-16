@@ -158,6 +158,7 @@ export function App() {
   const [paused, setPaused] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
   const [locked, setLocked] = useState(false);
+  const [needsAx, setNeedsAx] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   // Last item the user explicitly selected, by id — lets selection survive a
   // background re-capture reordering the list (#8) instead of jumping.
@@ -240,7 +241,13 @@ export function App() {
   async function activate(it: Item) {
     try {
       const pasted = await invoke<boolean>("paste_item", { id: it.id });
-      if (!pasted) flash("Copied — paste manually");
+      if (!pasted) {
+        flash("Copied — paste manually");
+        // On macOS auto-paste needs Accessibility permission; guide the user.
+        // The command returns true off macOS, so this never fires elsewhere.
+        const trusted = await invoke<boolean>("accessibility_trusted");
+        if (!trusted) setNeedsAx(true);
+      }
     } catch (e) {
       flash(`Paste failed: ${e}`);
     }
@@ -437,6 +444,21 @@ export function App() {
         </div>
       )}
 
+      {needsAx && (
+        <div className="ax-banner">
+          <span>{tr("ax_needed")}</span>
+          <button
+            className="chip active"
+            onClick={() => {
+              invoke("open_accessibility_settings");
+              setNeedsAx(false);
+            }}
+          >
+            {tr("ax_open")}
+          </button>
+          <button className="chip" onClick={() => setNeedsAx(false)}>{tr("close")}</button>
+        </div>
+      )}
       {notice && <div className="notice">{notice}</div>}
       {!showSettings && !locked && (
         <footer className="hints">

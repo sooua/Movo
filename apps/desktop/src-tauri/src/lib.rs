@@ -418,6 +418,42 @@ fn platform() -> String {
     std::env::consts::OS.to_string()
 }
 
+// macOS requires Accessibility permission for our synthesized paste keystroke
+// (enigo). Reading the frontmost app does not. `AXIsProcessTrusted` reports
+// whether we're allowed; the ApplicationServices framework provides it.
+#[cfg(target_os = "macos")]
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    // Returns a C `Boolean` (u8: 0/1), not a Rust bool.
+    fn AXIsProcessTrusted() -> u8;
+}
+
+/// Whether the app may synthesize keystrokes (auto-paste). Always true off
+/// macOS, where no such permission exists.
+#[tauri::command]
+fn accessibility_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Open macOS System Settings at Privacy & Security → Accessibility so the user
+/// can grant Movo permission to auto-paste. No-op on other platforms.
+#[tauri::command]
+fn open_accessibility_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -654,6 +690,8 @@ pub fn run() {
             set_pin,
             verify_pin,
             db_size,
+            accessibility_trusted,
+            open_accessibility_settings,
             copy_item,
             paste_item,
             hide_overlay,
