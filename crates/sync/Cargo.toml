@@ -11,7 +11,7 @@ iroh = "1.0"
 # mDNS local-network address lookup: lets peers dial each other by node id on
 # the LAN without a rendezvous server (phase-5 decision 2).
 iroh-mdns-address-lookup = "0.4"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 bincode = "1.3"
 base64 = "0.22"
 serde = { workspace = true }

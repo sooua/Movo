@@ -537,6 +537,7 @@ pub fn run() {
                 let keys = sync_state.keys();
                 let sync_store = store.clone();
                 let sync_signal = sync_trigger.clone();
+                let merged_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let node = match movo_sync::SyncNode::spawn_from_bytes(
                         sk,
@@ -552,6 +553,17 @@ pub fn run() {
                         }
                     };
                     eprintln!("[movo] sync node up: {}", node.endpoint_id());
+
+                    // Refresh the UI live when a peer's changes land, so a synced
+                    // clip shows on this device within a beat (reuses the
+                    // clip-added event the frontend already re-queries on).
+                    let merged = node.merged_signal();
+                    tauri::async_runtime::spawn(async move {
+                        loop {
+                            merged.notified().await;
+                            let _ = merged_handle.emit("clip-added", ());
+                        }
+                    });
                     loop {
                         for d in sync_store.list_devices().unwrap_or_default() {
                             if d.endpoint_id.is_empty() {

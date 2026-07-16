@@ -61,6 +61,11 @@ pub struct SyncNode {
     /// ponytail: single watermark, so we re-push our local backlog until the peer
     /// echoes something newer. Correct (merge is idempotent), just chatty.
     recv_cursor: Arc<Mutex<HashMap<EndpointId, String>>>,
+    /// Fired whenever an incoming exchange actually changed local state (a row
+    /// inserted or updated). The owning app waits on it to refresh its UI live,
+    /// so a synced clip appears on the receiver within a beat, not on the next
+    /// time it re-queries. See [`merged_signal`](Self::merged_signal).
+    merged: Arc<tokio::sync::Notify>,
 }
 
 impl SyncNode {
@@ -90,6 +95,7 @@ impl SyncNode {
             store,
             keys,
             recv_cursor: Arc::new(Mutex::new(HashMap::new())),
+            merged: Arc::new(tokio::sync::Notify::new()),
         };
         let bg = node.clone();
         tokio::spawn(async move {
@@ -119,6 +125,13 @@ impl SyncNode {
     /// so peers can dial us by id via mDNS.
     pub fn endpoint_id(&self) -> String {
         self.endpoint.id().to_string()
+    }
+
+    /// Signal fired after any incoming exchange that changed local state. The
+    /// app awaits `.notified()` and refreshes its UI, so synced clips show up on
+    /// the receiver live instead of on its next manual re-query.
+    pub fn merged_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.merged.clone()
     }
 
     /// Dial a peer by its durable node id string and run one exchange. mDNS
@@ -256,6 +269,7 @@ impl SyncNode {
         let sealed: Vec<Vec<u8>> = bincode::deserialize(buf)?;
         let key = self.keys.current_key();
         let mut newest: Option<String> = None;
+        let mut changed = false;
         for item in sealed {
             let row = match key
                 .open(&item, ALPN)
@@ -269,13 +283,19 @@ impl SyncNode {
             };
             let hlc = row.hlc.clone();
             // merge() may return Err on an unknown envelope version — skip such a
-            // row without letting its HLC advance our watermark.
-            if self.store.merge(&row).is_err() {
-                continue;
+            // row without letting its HLC advance our watermark. Ok(true) means
+            // local state actually changed (new row or newer version).
+            match self.store.merge(&row) {
+                Ok(did_change) => changed |= did_change,
+                Err(_) => continue,
             }
             if newest.as_deref().is_none_or(|cur| hlc.as_str() > cur) {
                 newest = Some(hlc);
             }
+        }
+        // Wake the app to refresh its UI only when something actually landed.
+        if changed {
+            self.merged.notify_one();
         }
         Ok(newest)
     }
