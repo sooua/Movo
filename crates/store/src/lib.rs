@@ -388,6 +388,21 @@ impl Store {
         hard_delete(&conn, &ids)
     }
 
+    /// Hard-delete items created before `cutoff_ms` (a "clear older than X"
+    /// action). Favorites survive when `keep_favorites` is set; pinned items
+    /// (snippets) always survive. Returns the number of rows removed.
+    pub fn clear_before(&self, cutoff_ms: i64, keep_favorites: bool) -> Result<usize> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql = if keep_favorites {
+            "SELECT id FROM clipboard_items \
+             WHERE created_at < ?1 AND is_favorite = 0 AND is_pinned = 0"
+        } else {
+            "SELECT id FROM clipboard_items WHERE created_at < ?1 AND is_pinned = 0"
+        };
+        let ids = collect_ids(&conn, sql, params![cutoff_ms])?;
+        hard_delete(&conn, &ids)
+    }
+
     /// Wipe history. With `keep_favorites`, favorited rows survive; otherwise
     /// everything goes. Returns the number of rows removed.
     pub fn clear(&self, keep_favorites: bool) -> Result<usize> {
@@ -1059,6 +1074,36 @@ mod tests {
             .insert(&ClipItem::from_text("gone").unwrap(), None, false, "")
             .unwrap();
         assert_ne!(again.id, r.id);
+    }
+
+    #[test]
+    fn clear_before_removes_old_keeps_recent_and_exempt() {
+        let s = mem();
+        let old = s.insert(&ClipItem::from_text("old").unwrap(), None, false, "").unwrap();
+        let fav = s.insert(&ClipItem::from_text("fav").unwrap(), None, false, "").unwrap();
+        let pin = s.insert(&ClipItem::from_text("pin").unwrap(), None, false, "").unwrap();
+        s.insert(&ClipItem::from_text("recent").unwrap(), None, false, "").unwrap();
+        s.toggle_favorite(&fav.id).unwrap();
+        s.toggle_pin(&pin.id).unwrap();
+        // Backdate old/fav/pin before the cutoff; recent keeps its ~now stamp.
+        {
+            let conn = s.conn.lock().unwrap();
+            for id in [&old.id, &fav.id, &pin.id] {
+                conn.execute(
+                    "UPDATE clipboard_items SET created_at = 1000 WHERE id = ?1",
+                    params![id],
+                )
+                .unwrap();
+            }
+        }
+        // Clear everything older than cutoff 2000, keeping favorites.
+        let removed = s.clear_before(2000, true).unwrap();
+        assert_eq!(removed, 1, "only the plain old item goes");
+        let left: Vec<String> = s.list(100).unwrap().into_iter().map(|r| r.preview_text).collect();
+        assert!(!left.contains(&"old".to_string()));
+        assert!(left.contains(&"fav".to_string()), "favorite exempt");
+        assert!(left.contains(&"pin".to_string()), "pinned exempt");
+        assert!(left.contains(&"recent".to_string()), "recent kept");
     }
 
     #[test]

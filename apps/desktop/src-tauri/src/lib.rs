@@ -253,6 +253,18 @@ fn clear_history(keep_favorites: bool, store: State<Arc<Store>>) -> Result<usize
     store.clear(keep_favorites).map_err(|e| e.to_string())
 }
 
+/// Clear items older than `days` (favorites and pinned snippets are kept).
+/// Returns the count removed.
+#[tauri::command]
+fn clear_history_before(days: u32, store: State<Arc<Store>>) -> Result<usize, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let cutoff = now - (days as i64) * 86_400_000;
+    store.clear_before(cutoff, true).map_err(|e| e.to_string())
+}
+
 /// Export history to a JSON file in the user's Downloads folder; returns the
 /// written path. Image bytes are omitted (only a `has_image` flag) to keep the
 /// file lean — text/url payloads export in full. Sensitive items are included
@@ -742,6 +754,7 @@ pub fn run() {
             get_config,
             set_config,
             clear_history,
+            clear_history_before,
             export_history,
             validate_hotkey,
             set_hotkey,

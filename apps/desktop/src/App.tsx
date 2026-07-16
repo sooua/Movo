@@ -704,6 +704,8 @@ function Settings({
   const [retentionDays, setRetentionDays] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
+  const [clearDays, setClearDays] = useState("7");
+  const [confirmBefore, setConfirmBefore] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [paused, setPaused] = useState(false);
   const [pinSet, setPinSet] = useState(false);
@@ -834,6 +836,21 @@ function Settings({
       flash("Could not clear history");
     }
     setConfirmAll(false);
+  }
+
+  async function clearBefore() {
+    if (!confirmBefore) {
+      setConfirmBefore(true);
+      return;
+    }
+    try {
+      const n = await invoke<number>("clear_history_before", { days: Number(clearDays) });
+      flash(`Cleared ${n}`);
+      refresh();
+    } catch {
+      flash("Could not clear history");
+    }
+    setConfirmBefore(false);
   }
 
   async function exportHistory() {
@@ -1016,6 +1033,32 @@ function Settings({
               </div>
 
               <div className="set-group">
+                <div className="set-row">
+                  <div className="set-row-label">
+                    <span className="set-row-title">{tr("clear_before")}</span>
+                  </div>
+                  <div className="set-row-ctl">
+                    <select
+                      className="search"
+                      value={clearDays}
+                      onChange={(e) => {
+                        setClearDays(e.target.value);
+                        setConfirmBefore(false);
+                      }}
+                    >
+                      {["1", "7", "30"].map((d) => (
+                        <option key={d} value={d}>{d} {tr("days_unit")}</option>
+                      ))}
+                    </select>
+                    <button
+                      className={confirmBefore ? "chip active" : "chip"}
+                      onClick={clearBefore}
+                      onMouseLeave={() => setConfirmBefore(false)}
+                    >
+                      {confirmBefore ? tr("clear_confirm") : tr("do_clear")}
+                    </button>
+                  </div>
+                </div>
                 <div className="set-row">
                   <div className="set-row-label">
                     <span className="set-row-title">{tr("clear_history")}</span>
