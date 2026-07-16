@@ -303,8 +303,9 @@ impl Store {
     }
 
     /// Enforce the retention policy by hard-deleting rows (freeing disk, unlike
-    /// [`delete`]'s soft-delete). Favorites are always kept and never counted
-    /// against `max_items`. Returns the number of rows removed. Cheap to call
+    /// [`delete`]'s soft-delete). Favorites and pinned items (snippets) are
+    /// always kept and never counted against `max_items`. Returns the number of
+    /// rows removed. Cheap to call
     /// after every insert: no-ops when nothing exceeds the limits.
     ///
     /// Removed: soft-deleted tombstones older than [`TOMBSTONE_GRACE_MS`] (recent
@@ -326,7 +327,7 @@ impl Store {
             ids.extend(collect_ids(
                 &conn,
                 "SELECT id FROM clipboard_items \
-                 WHERE is_favorite = 0 AND is_deleted = 0 AND created_at < ?1",
+                 WHERE is_favorite = 0 AND is_pinned = 0 AND is_deleted = 0 AND created_at < ?1",
                 params![cutoff],
             )?);
         }
@@ -335,7 +336,7 @@ impl Store {
             ids.extend(collect_ids(
                 &conn,
                 "SELECT id FROM clipboard_items \
-                 WHERE is_favorite = 0 AND is_deleted = 0 \
+                 WHERE is_favorite = 0 AND is_pinned = 0 AND is_deleted = 0 \
                  ORDER BY updated_at DESC LIMIT -1 OFFSET ?1",
                 params![max],
             )?);
@@ -928,6 +929,22 @@ mod tests {
         assert_eq!(left.len(), 3);
         assert!(left.iter().any(|r| r.preview_text == "n0")); // favorite kept
         assert!(left.iter().any(|r| r.preview_text == "n4")); // newest kept
+    }
+
+    #[test]
+    fn prune_keeps_pinned_snippets() {
+        let s = mem();
+        for i in 0..4 {
+            s.insert(&ClipItem::from_text(&format!("n{i}")).unwrap(), None, false, "")
+                .unwrap();
+        }
+        // Pin the oldest; it must survive the count cap like a favorite does.
+        let oldest = &s.list(100).unwrap()[3];
+        assert_eq!(oldest.preview_text, "n0");
+        s.toggle_pin(&oldest.id).unwrap();
+        s.prune(Some(1), None).unwrap();
+        let left = s.list(100).unwrap();
+        assert!(left.iter().any(|r| r.preview_text == "n0"), "pinned kept");
     }
 
     #[test]

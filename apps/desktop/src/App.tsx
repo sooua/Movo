@@ -14,6 +14,7 @@ import {
   Lock,
   Star,
   Pin,
+  Plus,
   Trash2,
   CornerDownLeft,
   RefreshCw,
@@ -137,6 +138,7 @@ export function App() {
   const [theme, setTheme] = useState<Theme>(loadTheme());
   const [deviceCount, setDeviceCount] = useState(0);
   const [paused, setPaused] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   // Last item the user explicitly selected, by id — lets selection survive a
   // background re-capture reordering the list (#8) instead of jumping.
@@ -231,6 +233,13 @@ export function App() {
   }
   async function pin(id: string) {
     await invoke("toggle_pin", { id });
+    setTick((n) => n + 1);
+  }
+  async function saveSnippet() {
+    const text = (draft ?? "").trim();
+    if (!text) return setDraft(null);
+    await invoke("add_snippet", { text });
+    setDraft(null);
     setTick((n) => n + 1);
   }
 
@@ -343,7 +352,33 @@ export function App() {
                   {tr(filterLabel[f])}
                 </button>
               ))}
+              <button
+                className="chip snippet-add"
+                title={tr("new_snippet")}
+                onClick={() => setDraft(draft === null ? "" : null)}
+              >
+                <Plus size={14} />
+              </button>
             </div>
+            {draft !== null && (
+              <div className="compose">
+                <textarea
+                  className="compose-input"
+                  autoFocus
+                  placeholder={tr("snippet_placeholder")}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setDraft(null);
+                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveSnippet();
+                  }}
+                />
+                <div className="compose-actions">
+                  <button className="chip active" onClick={saveSnippet}>{tr("save")}</button>
+                  <button className="chip" onClick={() => setDraft(null)}>{tr("cancel")}</button>
+                </div>
+              </div>
+            )}
             <ul className="list">
               {visible.length === 0 && <li className="empty">{tr("empty")}</li>}
               {visible.map((it, i) => (

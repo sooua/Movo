@@ -208,6 +208,39 @@ body {
   box-shadow: 0 0 0 3px rgba(56, 152, 236, 0.15);
 }
 
+/* snippet compose */
+.snippet-add {
+  margin-left: auto;
+  padding: 4px 8px;
+}
+.compose {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 14px 10px;
+}
+.compose-input {
+  min-height: 56px;
+  resize: vertical;
+  padding: 9px 12px;
+  border: 1px solid var(--border-2);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.compose-input:focus {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px rgba(56, 152, 236, 0.15);
+}
+.compose-actions {
+  display: flex;
+  gap: 6px;
+}
+
 /* filter chips */
 .filters {
   display: flex;

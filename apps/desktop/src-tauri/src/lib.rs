@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use config::{Config, Settings};
-use movo_clipboard::{Sensitivity, Watcher};
+use movo_clipboard::{ClipItem, Sensitivity, Watcher};
 use movo_store::{Record, Store};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
@@ -131,6 +131,26 @@ fn toggle_favorite(id: String, store: State<Arc<Store>>) -> Result<bool, String>
 #[tauri::command]
 fn toggle_pin(id: String, store: State<Arc<Store>>) -> Result<bool, String> {
     store.toggle_pin(&id).map_err(|e| e.to_string())
+}
+
+/// Create a user-authored snippet: a text clip inserted by hand (source
+/// "snippet") and pinned so it floats to the top and is exempt from retention
+/// pruning. Reuses the normal insert pipeline — snippets are just pinned clips.
+#[tauri::command]
+fn add_snippet(text: String, store: State<Arc<Store>>) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("empty snippet".into());
+    }
+    let item = ClipItem::from_text(text).ok_or("empty snippet")?;
+    let rec = store
+        .insert(&item, Some("snippet"), false, "")
+        .map_err(|e| e.to_string())?;
+    // Force-pin (idempotent: toggle only if the deduped row isn't already pinned).
+    if !rec.is_pinned {
+        store.toggle_pin(&rec.id).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// PNG bytes for an image item, as a `data:` URL for direct <img> rendering.
@@ -525,6 +545,7 @@ pub fn run() {
             delete_item,
             toggle_favorite,
             toggle_pin,
+            add_snippet,
             copy_item,
             paste_item,
             hide_overlay,

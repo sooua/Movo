@@ -74,6 +74,8 @@ const dict = {
     remove: "remove",
     favorite: "favorite",
     pin: "pin",
+    new_snippet: "New snippet",
+    snippet_placeholder: "Snippet text — kept pinned, never auto-cleared. ⌘↵ to save",
     delete: "delete",
   },
   zh: {
@@ -146,6 +148,8 @@ const dict = {
     remove: "移除",
     favorite: "收藏",
     pin: "置顶",
+    new_snippet: "新建片段",
+    snippet_placeholder: "片段内容 — 始终置顶，不会被自动清理。⌘↵ 保存",
     delete: "删除",
   },
 } as const;
