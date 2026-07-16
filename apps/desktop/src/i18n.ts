@@ -73,6 +73,7 @@ const dict = {
     revoke: "revoke",
     remove: "remove",
     favorite: "favorite",
+    pin: "pin",
     delete: "delete",
   },
   zh: {
@@ -144,6 +145,7 @@ const dict = {
     revoke: "撤销",
     remove: "移除",
     favorite: "收藏",
+    pin: "置顶",
     delete: "删除",
   },
 } as const;

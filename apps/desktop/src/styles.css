@@ -281,6 +281,10 @@ body {
   color: var(--accent);
   font-weight: 600;
 }
+.pin-dot {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
 .row:first-child {
   border-top: none;
 }

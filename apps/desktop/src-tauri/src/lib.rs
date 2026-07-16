@@ -128,6 +128,11 @@ fn toggle_favorite(id: String, store: State<Arc<Store>>) -> Result<bool, String>
     store.toggle_favorite(&id).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn toggle_pin(id: String, store: State<Arc<Store>>) -> Result<bool, String> {
+    store.toggle_pin(&id).map_err(|e| e.to_string())
+}
+
 /// PNG bytes for an image item, as a `data:` URL for direct <img> rendering.
 #[tauri::command]
 fn image_data(id: String, store: State<Arc<Store>>) -> Result<Option<String>, String> {
@@ -519,6 +524,7 @@ pub fn run() {
             search_items,
             delete_item,
             toggle_favorite,
+            toggle_pin,
             copy_item,
             paste_item,
             hide_overlay,

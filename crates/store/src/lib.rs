@@ -37,6 +37,7 @@ pub struct Record {
     pub has_image: bool,
     pub source_app: Option<String>,
     pub is_favorite: bool,
+    pub is_pinned: bool,
     pub is_sensitive: bool,
     /// "key" (token/API key), "password" (high-entropy), or "" (not sensitive).
     pub secret_kind: String,
@@ -69,6 +70,8 @@ pub struct SyncRow {
     pub image_png: Option<Vec<u8>>,
     pub source_app: Option<String>,
     pub is_favorite: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
     pub is_sensitive: bool,
     #[serde(default)]
     pub secret_kind: String,
@@ -194,13 +197,13 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
-                    c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
+                    c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
                     i.created_at, i.updated_at, i.secret_kind \
              FROM clipboard_fts f \
              JOIN clipboard_items i ON i.id = f.item_id \
              JOIN clipboard_content c ON c.item_id = i.id \
              WHERE f.body MATCH ?1 AND i.is_deleted = 0 \
-             ORDER BY i.is_favorite DESC, i.updated_at DESC LIMIT ?2",
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?2",
         )?;
         let rows = stmt
             .query_map(params![match_query, limit], row_to_record)?
@@ -213,11 +216,11 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
-                    c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
+                    c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
                     i.created_at, i.updated_at, i.secret_kind \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.is_deleted = 0 \
-             ORDER BY i.is_favorite DESC, i.updated_at DESC LIMIT ?1",
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt
             .query_map(params![limit], row_to_record)?
@@ -279,6 +282,24 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(fav)
+    }
+
+    /// Toggle pinned flag; returns the new value. Pinned items float above
+    /// favorites (see the ORDER BY in [`list`]). Syncs like favorite via LWW.
+    pub fn toggle_pin(&self, id: &str) -> Result<bool> {
+        let hlc = self.stamp();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE clipboard_items \
+             SET is_pinned = 1 - is_pinned, updated_at = ?2, hlc = ?3 WHERE id = ?1",
+            params![id, now_ms(), hlc],
+        )?;
+        let pinned: bool = conn.query_row(
+            "SELECT is_pinned FROM clipboard_items WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(pinned)
     }
 
     /// Enforce the retention policy by hard-deleting rows (freeing disk, unlike
@@ -345,7 +366,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, c.image_png, \
                     i.source_app, i.is_favorite, i.is_sensitive, i.is_deleted, i.created_at, i.hlc, \
-                    i.secret_kind \
+                    i.secret_kind, i.is_pinned \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.hlc > ?1 ORDER BY i.hlc ASC",
         )?;
@@ -366,6 +387,7 @@ impl Store {
                     created_at: r.get(10)?,
                     hlc: r.get(11)?,
                     secret_kind: r.get(12)?,
+                    is_pinned: r.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -402,9 +424,9 @@ impl Store {
                 let updated = parse_wall(&row.hlc).unwrap_or(0) as i64;
                 conn.execute(
                     "UPDATE clipboard_items \
-                     SET is_favorite = ?2, is_deleted = ?3, updated_at = ?4, hlc = ?5 \
+                     SET is_favorite = ?2, is_pinned = ?6, is_deleted = ?3, updated_at = ?4, hlc = ?5 \
                      WHERE id = ?1",
-                    params![row.id, row.is_favorite, row.is_deleted, updated, row.hlc],
+                    params![row.id, row.is_favorite, row.is_deleted, updated, row.hlc, row.is_pinned],
                 )?;
                 Ok(true)
             }
@@ -413,8 +435,8 @@ impl Store {
                 conn.execute(
                     "INSERT INTO clipboard_items \
                      (id, content_hash, kind, preview_text, source_app, is_favorite, \
-                      is_sensitive, secret_kind, is_deleted, created_at, updated_at, hlc) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+                      is_sensitive, secret_kind, is_deleted, created_at, updated_at, hlc, is_pinned) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)",
                     params![
                         row.id,
                         row.content_hash,
@@ -427,6 +449,7 @@ impl Store {
                         row.is_deleted,
                         created,
                         row.hlc,
+                        row.is_pinned,
                     ],
                 )?;
                 conn.execute(
@@ -564,6 +587,7 @@ fn migrate(conn: &Connection) -> Result<String> {
             preview_text  TEXT NOT NULL,
             source_app    TEXT,
             is_favorite   INTEGER NOT NULL DEFAULT 0,
+            is_pinned     INTEGER NOT NULL DEFAULT 0,
             is_sensitive  INTEGER NOT NULL DEFAULT 0,
             secret_kind   TEXT NOT NULL DEFAULT '',
             is_deleted    INTEGER NOT NULL DEFAULT 0,
@@ -605,6 +629,10 @@ fn migrate(conn: &Connection) -> Result<String> {
     );
     let _ = conn.execute(
         "ALTER TABLE clipboard_items ADD COLUMN secret_kind TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE clipboard_items ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
         [],
     );
     // devices predating step 5 lack the iroh node id column.
@@ -752,7 +780,7 @@ fn fts_query(input: &str) -> Option<String> {
 fn fetch(conn: &Connection, id: &str) -> Result<Record> {
     let rec = conn.query_row(
         "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
-                c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_sensitive, \
+                c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
                 i.created_at, i.updated_at, i.secret_kind \
          FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
          WHERE i.id = ?1",
@@ -772,10 +800,11 @@ fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
         has_image: r.get(5)?,
         source_app: r.get(6)?,
         is_favorite: r.get(7)?,
-        is_sensitive: r.get(8)?,
-        created_at: r.get(9)?,
-        updated_at: r.get(10)?,
-        secret_kind: r.get(11)?,
+        is_pinned: r.get(8)?,
+        is_sensitive: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+        secret_kind: r.get(12)?,
     })
 }
 
@@ -819,6 +848,28 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, two.id, "favorite floats to top");
         assert!(list[0].is_favorite);
+    }
+
+    #[test]
+    fn pinned_floats_above_favorite() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("plain").unwrap(), None, false, "")
+            .unwrap();
+        let fav = s
+            .insert(&ClipItem::from_text("fav").unwrap(), None, false, "")
+            .unwrap();
+        let pin = s
+            .insert(&ClipItem::from_text("pin").unwrap(), None, false, "")
+            .unwrap();
+        s.toggle_favorite(&fav.id).unwrap();
+        assert!(s.toggle_pin(&pin.id).unwrap());
+        let list = s.list(100).unwrap();
+        assert_eq!(list[0].id, pin.id, "pinned floats above favorite");
+        assert!(list[0].is_pinned);
+        assert_eq!(list[1].id, fav.id, "favorite second");
+        // Unpin returns to recency order (favorite floats back to top).
+        assert!(!s.toggle_pin(&pin.id).unwrap());
+        assert_eq!(s.list(100).unwrap()[0].id, fav.id);
     }
 
     #[test]

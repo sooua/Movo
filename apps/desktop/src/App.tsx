@@ -13,6 +13,7 @@ import {
   Image as ImageIcon,
   Lock,
   Star,
+  Pin,
   Trash2,
   CornerDownLeft,
   RefreshCw,
@@ -28,6 +29,7 @@ interface Item {
   has_image: boolean;
   source_app: string | null;
   is_favorite: boolean;
+  is_pinned: boolean;
   is_sensitive: boolean;
   secret_kind: string;
   created_at: number;
@@ -227,6 +229,10 @@ export function App() {
     await invoke("toggle_favorite", { id });
     setTick((n) => n + 1);
   }
+  async function pin(id: string) {
+    await invoke("toggle_pin", { id });
+    setTick((n) => n + 1);
+  }
 
   function toggleTheme() {
     const next: Theme = theme === "dark" ? "light" : "dark";
@@ -357,13 +363,14 @@ export function App() {
                   ) : (
                     <span className="preview">{it.preview_text}</span>
                   )}
+                  {it.is_pinned && <Pin size={12} className="pin-dot" />}
                   <span className="meta">{relTime(it.updated_at)}</span>
                 </li>
               ))}
             </ul>
           </div>
           <div className="right">
-            <Detail item={visible[selected]} tr={tr} onPaste={activate} onStar={star} onDelete={del} />
+            <Detail item={visible[selected]} tr={tr} onPaste={activate} onStar={star} onPin={pin} onDelete={del} />
           </div>
         </div>
       )}
@@ -387,12 +394,14 @@ function Detail({
   tr,
   onPaste,
   onStar,
+  onPin,
   onDelete,
 }: {
   item: Item | undefined;
   tr: (k: Key) => string;
   onPaste: (it: Item) => void;
   onStar: (id: string) => void;
+  onPin: (id: string) => void;
   onDelete: (id: string) => void;
 }) {
   if (!item) return <div className="detail-empty">{tr("empty_detail")}</div>;
@@ -425,6 +434,9 @@ function Detail({
         </button>
         <button className="chip" onClick={() => onStar(item.id)}>
           <Star size={15} fill={item.is_favorite ? "currentColor" : "none"} /> {tr("favorite")}
+        </button>
+        <button className={item.is_pinned ? "chip active" : "chip"} onClick={() => onPin(item.id)}>
+          <Pin size={15} fill={item.is_pinned ? "currentColor" : "none"} /> {tr("pin")}
         </button>
         <button className="chip" onClick={() => onDelete(item.id)}>
           <Trash2 size={15} /> {tr("delete")}
