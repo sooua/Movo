@@ -260,6 +260,19 @@ fn export_history(app: tauri::AppHandle, store: State<Arc<Store>>) -> Result<Str
     Ok(path.to_string_lossy().to_string())
 }
 
+/// On-disk size of the history database in bytes (main file plus the WAL/shm
+/// sidecars), so Settings can show how much space history is using.
+#[tauri::command]
+fn db_size(app: tauri::AppHandle) -> Result<u64, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let total = ["history.db", "history.db-wal", "history.db-shm"]
+        .iter()
+        .filter_map(|f| std::fs::metadata(dir.join(f)).ok())
+        .map(|m| m.len())
+        .sum();
+    Ok(total)
+}
+
 /// True if `accel` is a parseable global-shortcut accelerator, so the settings
 /// panel can flag a typo before it silently falls back to auto-probe on restart.
 /// Blank is treated as valid (blank = auto-probe a free chord).
@@ -579,6 +592,7 @@ pub fn run() {
             pin_is_set,
             set_pin,
             verify_pin,
+            db_size,
             copy_item,
             paste_item,
             hide_overlay,

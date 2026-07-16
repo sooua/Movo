@@ -87,6 +87,18 @@ function relTime(ms: number): string {
   return `${Math.floor(s / 86400)}d`;
 }
 
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(1)} ${units[i]}`;
+}
+
 function loadTheme(): Theme {
   const v = localStorage.getItem("movo-theme");
   if (v === "light" || v === "dark") return v;
@@ -557,6 +569,7 @@ function Settings({
   const [paused, setPaused] = useState(false);
   const [pinSet, setPinSet] = useState(false);
   const [pinDraft, setPinDraft] = useState<string | null>(null);
+  const [dbSize, setDbSize] = useState<number | null>(null);
   const [cat, setCat] = useState<"general" | "history" | "devices">("general");
   const [os, setOs] = useState("windows");
   const [recording, setRecording] = useState(false);
@@ -571,6 +584,7 @@ function Settings({
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
     invoke<boolean>("get_paused").then(setPaused).catch(() => {});
     invoke<boolean>("pin_is_set").then(setPinSet).catch(() => {});
+    invoke<number>("db_size").then(setDbSize).catch(() => {});
     invoke<string>("platform").then(setOs).catch(() => {});
   }, []);
 
@@ -841,6 +855,14 @@ function Settings({
                       placeholder={tr("keep_days")}
                       onChange={(e) => setRetentionDays(e.target.value)}
                     />
+                  </div>
+                </div>
+                <div className="set-row">
+                  <div className="set-row-label">
+                    <span className="set-row-title">{tr("disk_usage")}</span>
+                  </div>
+                  <div className="set-row-ctl">
+                    <span className="set-stat">{dbSize == null ? "—" : formatBytes(dbSize)}</span>
                   </div>
                 </div>
               </div>
