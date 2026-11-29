@@ -13,3 +13,8 @@ apps/desktop/src-tauri/icon-src.png
 
 # Stray Pencil scratch files at repo root
 /untitled.pen
+
+# Playwright output
+**/test-results/
+**/playwright-report/
+**/blob-report/
