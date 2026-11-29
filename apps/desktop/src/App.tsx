@@ -175,6 +175,9 @@ export function App() {
   const selectedIdRef = useRef<string | null>(null);
   const queryRef = useRef(query);
   const pasting = useRef(false);
+  // Set when the overlay is dismissed or the query changes, so a search that
+  // finishes afterwards cannot paste into the app that just took focus.
+  const suppressArmedPaste = useRef(false);
   const noticeTimer = useRef<number | null>(null);
   const flushSettings = useRef<(() => Promise<void>) | null>(null);
   const tr = (k: Key) => t(lang, k);
@@ -201,6 +204,7 @@ export function App() {
   useEffect(() => {
     const queryChanged = queryRef.current !== query;
     queryRef.current = query;
+    if (queryChanged) disarmPaste();
     let alive = true;
     const timer = window.setTimeout(async () => {
       try {
@@ -217,7 +221,7 @@ export function App() {
       } catch {
         if (!alive) return;
         setPhase("error");
-        setArmPaste(false);
+        disarmPaste();
       }
     }, queryChanged ? 120 : 0);
     return () => {
@@ -239,6 +243,7 @@ export function App() {
       listen("device-paired", refreshDevices),
       listen<boolean>("capture-paused", (e) => setPaused(e.payload)),
       listen("overlay-shown", () => {
+        disarmPaste();
         setQuery("");
         setFilter("all");
         setSelected(0);
@@ -248,6 +253,7 @@ export function App() {
         invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
         searchRef.current?.focus();
       }),
+      listen("overlay-hidden", () => disarmPaste()),
     ];
     return () => uns.forEach((u) => u.then((f) => f()));
   }, []);
@@ -292,12 +298,24 @@ export function App() {
 
   const resultsReady = phase === "ready" && query === resultQuery;
 
+  function disarmPaste() {
+    suppressArmedPaste.current = true;
+    setArmPaste(false);
+  }
+
   useEffect(() => {
-    if (!armPaste || !resultsReady) return;
+    if (!armPaste || !resultsReady || suppressArmedPaste.current) return;
     setArmPaste(false);
     const it = visible[0];
-    if (it) void activate(it);
-    else flash(tr("empty_search"));
+    // Visibility is checked after the await so a hide that landed while search
+    // was in flight still wins. activate's own guard collapses a strict-mode
+    // double run into one paste.
+    void (async () => {
+      const shown = await invoke<boolean>("overlay_visible");
+      if (suppressArmedPaste.current || !shown) return;
+      if (it) void activate(it);
+      else flash(tr("empty_search"));
+    })();
     // activate/flash close over the render that observed fresh results.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [armPaste, resultsReady, visible]);
@@ -422,6 +440,7 @@ export function App() {
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (!resultsReady) {
+        suppressArmedPaste.current = false;
         setArmPaste(true);
         return;
       }
@@ -429,7 +448,7 @@ export function App() {
       if (it) void activate(it);
     } else if (e.key === "Escape") {
       e.preventDefault();
-      setArmPaste(false);
+      disarmPaste();
       invoke("hide_overlay");
     } else if ((e.metaKey || e.ctrlKey) && e.key >= "1" && e.key <= "9") {
       e.preventDefault();
@@ -514,7 +533,16 @@ export function App() {
           <button type="button" className="tbtn" aria-label={tr("minimize")} title={tr("minimize")} onClick={() => invoke("minimize_window")}>
             <Minus size={17} />
           </button>
-          <button type="button" className="tbtn close" aria-label={tr("close")} title={tr("close")} onClick={() => invoke("hide_overlay")}>
+          <button
+            type="button"
+            className="tbtn close"
+            aria-label={tr("close")}
+            title={tr("close")}
+            onClick={() => {
+              disarmPaste();
+              void invoke("hide_overlay");
+            }}
+          >
             <X size={17} />
           </button>
         </div>
@@ -1038,14 +1066,23 @@ function Settings({
   }
 
   async function applyHotkey(accel: string) {
-    hotkeyRef.current = accel;
-    setHotkey(accel);
     setRecording(false);
+    const previous = hotkeyRef.current;
+    setHotkey(accel);
     try {
-      const active = await enqueue(() => invoke<string>("set_hotkey", { accel }));
+      // Commit the field only after the shortcut is actually registered.
+      // A later set_config reads hotkeyRef and would otherwise store a chord
+      // that never took effect.
+      const active = await enqueue(async () => {
+        const registered = await invoke<string>("set_hotkey", { accel });
+        hotkeyRef.current = accel;
+        return registered;
+      });
       setActiveHotkey(active);
       flash(`${tr("hotkey_label")}: ${prettyAccel(active, os)}`);
     } catch (e) {
+      hotkeyRef.current = previous;
+      setHotkey(previous);
       flash(`${tr("hotkey_label")}: ${e}`);
     }
   }

@@ -123,6 +123,32 @@ test("search selects the first match and Enter pastes it once; reload keeps the 
   await expect(page.getByRole("option", { name: /预算终稿/ })).toBeVisible();
 });
 
+test("Enter during search pastes the first match when the window stays open", async ({ page }) => {
+  await openHistory(page, history());
+  await page.evaluate(() => {
+    window.__movoE2E.searchDelayMs = 350;
+  });
+  const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
+  await search.fill("预算");
+  await search.press("Enter");
+  await expect.poll(() => pastes(page)).toEqual(["zh"]);
+});
+
+test("Enter during search pastes the match, and closing before it arrives pastes nothing", async ({ page }) => {
+  await openHistory(page, history());
+  await page.evaluate(() => {
+    window.__movoE2E.searchDelayMs = 400;
+  });
+  const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
+  await search.fill("预算");
+  await search.press("Enter");
+  await page.getByRole("button", { name: "关闭" }).click();
+  await expect(page.getByRole("option", { name: /明天开会讨论预算/ })).toBeVisible();
+  await expect.poll(() => pastes(page)).toEqual([]);
+  await page.evaluate(() => window.__movoE2E.showOverlay());
+  await expect.poll(() => pastes(page)).toEqual([]);
+});
+
 test("a second paste started while the first is in flight is ignored", async ({ page }) => {
   await openHistory(page, history());
   await page.evaluate(() => {
@@ -212,6 +238,27 @@ test("a retention limit is saved when leaving settings and still applied after r
   await page.getByRole("button", { name: "设置" }).click();
   await page.getByRole("button", { name: "历史" }).click();
   await expect(page.getByRole("spinbutton", { name: "最大条数" })).toHaveValue("1");
+});
+
+test("a hotkey that fails to register is not stored by the next settings save", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByRole("button", { name: "设置" }).click();
+  await page.evaluate(() => {
+    window.__movoE2E.failNextHotkey = true;
+  });
+  await page.getByRole("button", { name: "录制" }).click();
+  await page.getByPlaceholder("按下按键…").press("Control+Shift+K");
+  await expect(page.getByRole("status")).toContainText("全局热键");
+  await expect(page.getByText("Ctrl + Shift + K")).toHaveCount(0);
+  await page.getByRole("button", { name: "历史" }).click();
+  await page.getByPlaceholder("应用名，如 chrome").fill("notepad.exe");
+  await page.getByRole("button", { name: "添加" }).click();
+  await expect(page.getByText("notepad.exe")).toBeVisible();
+  const hotkey = await page.evaluate(() => {
+    const raw = localStorage.getItem("movo-e2e-db");
+    return raw ? (JSON.parse(raw).config.hotkey as string | null) : "missing";
+  });
+  expect(hotkey).toBeNull();
 });
 
 test("a short PIN is rejected and a valid PIN gates the history", async ({ page }) => {
@@ -311,6 +358,10 @@ declare global {
       pasteReturnsFalse: boolean;
       failSearch: boolean;
       pasteDelayMs: number;
+      searchDelayMs: number;
+      failNextHotkey: boolean;
+      hideOverlay: () => void;
+      showOverlay: () => void;
     };
   }
 }

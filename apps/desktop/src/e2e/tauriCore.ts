@@ -76,12 +76,24 @@ function save() {
   localStorage.setItem(KEY, JSON.stringify(db));
 }
 
+let overlayHidden = false;
+
 const e2e = {
   pastes: [] as string[],
   failNextPaste: false,
   pasteReturnsFalse: false,
   failSearch: false,
   pasteDelayMs: 0,
+  searchDelayMs: 0,
+  failNextHotkey: false,
+  hideOverlay() {
+    overlayHidden = true;
+    emit("overlay-hidden");
+  },
+  showOverlay() {
+    overlayHidden = false;
+    emit("overlay-shown");
+  },
 };
 
 declare global {
@@ -166,10 +178,14 @@ export async function invoke<T>(cmd: string, args: Record<string, unknown> = {})
 function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
   switch (cmd) {
     case "search_items": {
-      if (e2e.failSearch) throw new Error("search unavailable");
       const query = String(args.query ?? "");
       const limit = Number(args.limit ?? 200);
-      return search(query, limit);
+      const delay = e2e.searchDelayMs;
+      return (async () => {
+        if (delay) await new Promise((r) => setTimeout(r, delay));
+        if (e2e.failSearch) throw new Error("search unavailable");
+        return search(query, limit);
+      })();
     }
     case "list_items":
       return search("", Number(args.limit ?? 200));
@@ -282,6 +298,10 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return removed;
     }
     case "set_hotkey": {
+      if (e2e.failNextHotkey) {
+        e2e.failNextHotkey = false;
+        throw new Error("hotkey unavailable");
+      }
       const accel = String(args.accel ?? "").trim();
       db.config.hotkey = accel || null;
       db.activeHotkey = accel || "CommandOrControl+Alt+H";
@@ -347,8 +367,12 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     case "accessibility_trusted":
       return true;
-    case "open_accessibility_settings":
+    case "overlay_visible":
+      return !overlayHidden;
     case "hide_overlay":
+      e2e.hideOverlay();
+      return null;
+    case "open_accessibility_settings":
     case "minimize_window":
     case "set_tray_labels":
       return null;
