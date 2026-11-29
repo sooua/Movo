@@ -102,6 +102,13 @@ body {
   gap: 8px;
   cursor: pointer;
 }
+button.home-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+}
 .brand {
   font-family: var(--serif);
   font-weight: 500;
@@ -324,6 +331,18 @@ body {
 .chip:hover {
   box-shadow: 0 0 0 1px var(--ring);
 }
+.chip:focus-visible,
+.tbtn:focus-visible,
+.nav-item:focus-visible,
+.home-btn:focus-visible,
+.act:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.chip kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+}
 .chip.active {
   background: var(--accent);
   border-color: var(--accent);
@@ -337,6 +356,9 @@ body {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+.list.is-stale {
+  opacity: 0.55;
 }
 /* keep scroll, hide the scrollbar/track on the main view */
 .list,
@@ -441,6 +463,10 @@ body {
   color: var(--accent);
 }
 .empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
   color: var(--fg-3);
   font-family: var(--serif);
   font-style: italic;
@@ -465,6 +491,10 @@ body {
   color: var(--fg-2);
 }
 .notice {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
   margin: 0 10px 8px;
   padding: 7px 10px;
   border-radius: 8px;
@@ -787,10 +817,56 @@ body {
 }
 .detail-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   flex: none;
   padding-top: 4px;
   border-top: 1px solid var(--border);
+}
+.chip {
+  flex: none;
+}
+
+@media (max-width: 720px) {
+  .body {
+    flex-direction: column;
+  }
+  .left {
+    width: 100%;
+    min-width: 0;
+    border-right: none;
+    border-bottom: 1px solid var(--border-2);
+  }
+  .right {
+    flex: 0 0 auto;
+    max-height: 42%;
+  }
+  .detail {
+    padding: 10px 12px;
+  }
+  .detail-body {
+    max-height: 96px;
+  }
+  .filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+  .hints {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .set-nav {
+    width: 108px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
 }
 .devices {
   display: flex;
