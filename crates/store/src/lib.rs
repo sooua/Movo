@@ -403,17 +403,44 @@ impl Store {
         hard_delete(&conn, &ids)
     }
 
-    /// Wipe history. With `keep_favorites`, favorited rows survive; otherwise
+    /// Wipe history. With `keep_favorites`, favorited rows and pinned snippets
+    /// survive (same exemption as [`prune`] and [`clear_before`]); otherwise
     /// everything goes. Returns the number of rows removed.
     pub fn clear(&self, keep_favorites: bool) -> Result<usize> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let sql = if keep_favorites {
-            "SELECT id FROM clipboard_items WHERE is_favorite = 0"
+            "SELECT id FROM clipboard_items WHERE is_favorite = 0 AND is_pinned = 0"
         } else {
             "SELECT id FROM clipboard_items"
         };
         let ids = collect_ids(&conn, sql, params![])?;
         hard_delete(&conn, &ids)
+    }
+
+    /// Undo a soft-delete. The FTS row is left in place by [`delete`], so the
+    /// item becomes searchable again. Returns whether a tombstone was restored.
+    pub fn restore(&self, id: &str) -> Result<bool> {
+        let hlc = self.stamp();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let n = conn.execute(
+            "UPDATE clipboard_items SET is_deleted = 0, updated_at = ?2, hlc = ?3 \
+             WHERE id = ?1 AND is_deleted = 1",
+            params![id, now_ms(), hlc],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Set the pinned flag to an absolute value. Unlike [`toggle_pin`], repeating
+    /// the same value does not flip the row — snippet creation uses this so a
+    /// double submit cannot unpin the snippet it just created.
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let hlc = self.stamp();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE clipboard_items SET is_pinned = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?1",
+            params![id, pinned, now_ms(), hlc],
+        )?;
+        Ok(())
     }
 
     /// Every row whose HLC is strictly greater than `cursor` (all rows when
@@ -470,6 +497,12 @@ impl Store {
         // Keep the local clock at or ahead of anything we observe from a peer.
         if let Some(w) = parse_wall(&row.hlc) {
             self.clock.lock().expect("clock mutex poisoned").observe(w);
+        }
+        // Secrets stay on the device that captured them. A peer must not be able
+        // to insert one (or to echo one back and clobber local favorite/delete
+        // state). Callers that push changes also skip these rows entirely.
+        if row.is_sensitive {
+            return Ok(false);
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
         let local: Option<String> = conn
@@ -739,22 +772,58 @@ fn migrate(conn: &Connection) -> Result<String> {
     )?;
     // Full-text index (FTS5, bundled with rusqlite). Standalone table keyed by
     // item_id; soft-deletes are filtered at query time via a JOIN, so rows are
-    // never removed here. Backfill runs once when the index is empty (covers
-    // dbs created before FTS5 existed).
+    // never removed here. unicode61 keeps each CJK run as one token, so a search
+    // for a character in the middle of a sentence never matches. We segment CJK
+    // into single-character tokens (see [`segment_fts`]) and rebuild when an
+    // older index (or a pre-FTS database) is opened.
     conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_fts
             USING fts5(item_id UNINDEXED, body, tokenize = 'unicode61');",
     )?;
-    let fts_count: i64 = conn.query_row("SELECT count(*) FROM clipboard_fts", [], |r| r.get(0))?;
-    if fts_count == 0 {
-        conn.execute(
-            "INSERT INTO clipboard_fts (item_id, body)
-             SELECT i.id, i.preview_text || ' ' || COALESCE(c.plain_text, '')
-             FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id",
+    let fts_version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM sync_meta WHERE key = 'fts_index'",
             [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if fts_version.as_deref() != Some(FTS_INDEX_VERSION) {
+        rebuild_fts(conn)?;
+        conn.execute(
+            "INSERT INTO sync_meta (key, value) VALUES ('fts_index', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = ?1",
+            params![FTS_INDEX_VERSION],
         )?;
     }
     Ok(device_id)
+}
+
+/// Bump when the indexed text shape changes so existing databases rebuild.
+const FTS_INDEX_VERSION: &str = "cjk-chars-v1";
+
+/// Reindex every row with the current [`fts_body`] segmentation.
+fn rebuild_fts(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM clipboard_fts", [])?;
+    let mut stmt = conn.prepare(
+        "SELECT i.id, i.preview_text, c.plain_text \
+         FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, preview, plain) in rows {
+        conn.execute(
+            "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
+            params![id, fts_body(preview, plain.as_deref())],
+        )?;
+    }
+    Ok(())
 }
 
 /// Hybrid Logical Clock. Emits a lexicographically-sortable hex token
@@ -816,24 +885,99 @@ fn device_u32(device_id: &str) -> u32 {
     u32::from_str_radix(hex.get(0..8).unwrap_or("0"), 16).unwrap_or(0)
 }
 
-/// Text indexed for one item: preview plus its text payload (if any).
+/// Text indexed for one item: preview plus its text payload (if any), with CJK
+/// segmented so a substring in the middle of a sentence is searchable.
 fn fts_body(preview: String, plain_text: Option<&str>) -> String {
-    match plain_text {
+    let combined = match plain_text {
         Some(t) => format!("{preview} {t}"),
         None => preview,
-    }
+    };
+    segment_fts(&combined)
 }
 
-/// Turn raw user input into a safe FTS5 MATCH expression: each token becomes a
-/// quoted prefix term (implicit AND). Returns `None` when nothing searchable
-/// remains, so callers fall back to a plain list. Quoting neutralises FTS5
-/// operator syntax so arbitrary input can't produce a query error.
+/// True for Han, Kana, and Hangul characters. unicode61 treats a whole run of
+/// these as a single token, which makes mid-phrase search miss.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+/// Insert spaces around CJK characters so each one is its own FTS token, while
+/// leaving Latin words intact (`预算hello` → `预 算 hello`).
+fn segment_fts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_cjk = false;
+    for ch in text.chars() {
+        let cjk = is_cjk(ch);
+        if cjk {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push(ch);
+            prev_cjk = true;
+        } else {
+            if prev_cjk && !ch.is_whitespace() {
+                out.push(' ');
+            }
+            out.push(ch);
+            prev_cjk = false;
+        }
+    }
+    out
+}
+
+/// Tokens of one user word: CJK characters (punctuation dropped) and alphanumeric
+/// runs, in order. Used to build an adjacent phrase rather than a bag of letters.
+fn phrase_tokens(token: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut latin = String::new();
+    let flush = |latin: &mut String, parts: &mut Vec<String>| {
+        if !latin.is_empty() {
+            parts.push(std::mem::take(latin));
+        }
+    };
+    for ch in token.chars() {
+        if is_cjk(ch) {
+            flush(&mut latin, &mut parts);
+            parts.push(ch.to_string());
+        } else if ch.is_alphanumeric() {
+            latin.push(ch);
+        } else {
+            flush(&mut latin, &mut parts);
+        }
+    }
+    flush(&mut latin, &mut parts);
+    parts
+}
+
+/// Turn raw user input into a safe FTS5 MATCH expression: each whitespace-separated
+/// word becomes a quoted prefix term (implicit AND). CJK words become a phrase of
+/// single characters so `预算` matches the middle of `明天开会讨论预算` and does
+/// not match those characters scattered apart. Returns `None` when nothing
+/// searchable remains, so callers fall back to a plain list. Quoting neutralises
+/// FTS5 operator syntax so arbitrary input can't produce a query error.
 fn fts_query(input: &str) -> Option<String> {
     let terms: Vec<String> = input
         .split_whitespace()
-        .map(|tok| tok.replace('"', ""))
+        .map(|tok| tok.replace(['"', '*'], ""))
         .filter(|tok| !tok.is_empty())
-        .map(|tok| format!("\"{tok}\"*"))
+        .filter_map(|tok| {
+            if tok.chars().any(is_cjk) {
+                let phrase = phrase_tokens(&tok);
+                if phrase.is_empty() {
+                    None
+                } else {
+                    Some(format!("\"{}\"*", phrase.join(" ")))
+                }
+            } else {
+                Some(format!("\"{tok}\"*"))
+            }
+        })
         .collect();
     if terms.is_empty() {
         None
@@ -1015,12 +1159,24 @@ mod tests {
     fn prune_caps_count_but_keeps_favorites() {
         let s = mem();
         for i in 0..5 {
-            s.insert(&ClipItem::from_text(&format!("n{i}")).unwrap(), None, false, "")
+            let rec = s
+                .insert(&ClipItem::from_text(&format!("n{i}")).unwrap(), None, false, "")
                 .unwrap();
+            // Same-millisecond inserts tie on updated_at; pin the order so the
+            // oldest row is unambiguously n0.
+            let conn = s.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE clipboard_items SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![1_000 + i, rec.id],
+            )
+            .unwrap();
         }
-        // Favorite the oldest so we can prove it survives the count cap.
-        let oldest = &s.list(100).unwrap()[4];
-        assert_eq!(oldest.preview_text, "n0");
+        let oldest = s
+            .list(100)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.preview_text == "n0")
+            .unwrap();
         s.toggle_favorite(&oldest.id).unwrap();
 
         // Keep newest 2 non-favorites; the favorite is exempt → 3 rows remain.
@@ -1036,12 +1192,23 @@ mod tests {
     fn prune_keeps_pinned_snippets() {
         let s = mem();
         for i in 0..4 {
-            s.insert(&ClipItem::from_text(&format!("n{i}")).unwrap(), None, false, "")
+            let rec = s
+                .insert(&ClipItem::from_text(&format!("n{i}")).unwrap(), None, false, "")
                 .unwrap();
+            let conn = s.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE clipboard_items SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![1_000 + i, rec.id],
+            )
+            .unwrap();
         }
         // Pin the oldest; it must survive the count cap like a favorite does.
-        let oldest = &s.list(100).unwrap()[3];
-        assert_eq!(oldest.preview_text, "n0");
+        let oldest = s
+            .list(100)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.preview_text == "n0")
+            .unwrap();
         s.toggle_pin(&oldest.id).unwrap();
         s.prune(Some(1), None).unwrap();
         let left = s.list(100).unwrap();
@@ -1114,11 +1281,128 @@ mod tests {
         let fav = s
             .insert(&ClipItem::from_text("keep").unwrap(), None, false, "")
             .unwrap();
+        let pin = s
+            .insert(&ClipItem::from_text("snippet").unwrap(), None, false, "")
+            .unwrap();
         s.toggle_favorite(&fav.id).unwrap();
-        assert_eq!(s.clear(true).unwrap(), 1);
-        assert_eq!(s.list(100).unwrap().len(), 1);
-        assert_eq!(s.clear(false).unwrap(), 1);
+        s.set_pinned(&pin.id, true).unwrap();
+        // Repeating the pin must not unpin (snippet save is not a toggle).
+        s.set_pinned(&pin.id, true).unwrap();
+        assert!(s.list(100).unwrap().iter().any(|r| r.id == pin.id && r.is_pinned));
+        assert_eq!(s.clear(true).unwrap(), 1, "plain history goes");
+        let left: Vec<_> = s.list(100).unwrap().into_iter().map(|r| r.preview_text).collect();
+        assert!(left.contains(&"keep".to_string()), "favorite kept");
+        assert!(left.contains(&"snippet".to_string()), "pinned snippet kept");
+        assert!(!left.contains(&"plain".to_string()));
+        assert_eq!(s.clear(false).unwrap(), 2);
         assert!(s.list(100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_undoes_soft_delete_and_is_searchable() {
+        let s = mem();
+        let r = s
+            .insert(&ClipItem::from_text("bring me back").unwrap(), None, false, "")
+            .unwrap();
+        s.delete(&r.id).unwrap();
+        assert!(s.list(10).unwrap().is_empty());
+        assert!(s.search("back", 10).unwrap().is_empty());
+        assert!(s.restore(&r.id).unwrap());
+        assert_eq!(s.list(10).unwrap().len(), 1);
+        assert_eq!(s.search("back", 10).unwrap().len(), 1);
+        assert!(!s.restore(&r.id).unwrap(), "already live");
+    }
+
+    #[test]
+    fn search_finds_cjk_substring_not_only_prefix() {
+        let s = mem();
+        s.insert(
+            &ClipItem::from_text("明天开会讨论预算").unwrap(),
+            None,
+            false,
+            "",
+        )
+        .unwrap();
+        s.insert(&ClipItem::from_text("hello world").unwrap(), None, false, "")
+            .unwrap();
+        let hits = s.search("预算", 20).unwrap();
+        assert_eq!(hits.len(), 1, "mid-sentence CJK substring must match");
+        assert!(hits[0].preview_text.contains("预算"));
+        // Not a bag-of-characters match: 会 and 预 are not adjacent.
+        assert!(
+            s.search("会预", 20).unwrap().is_empty(),
+            "scattered CJK characters must not match"
+        );
+        assert_eq!(s.search("wor", 20).unwrap().len(), 1, "latin prefix still works");
+        // Punctuation inside the query must not error or drop the CJK phrase.
+        assert_eq!(s.search("预算，", 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_rebuilds_unsegmented_fts_index() {
+        let path = std::env::temp_dir().join(format!("movo-fts-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let id = {
+            let s = Store::open(&path).unwrap();
+            let rec = s
+                .insert(
+                    &ClipItem::from_text("明天开会讨论预算").unwrap(),
+                    None,
+                    false,
+                    "",
+                )
+                .unwrap();
+            // Simulate an index built before CJK segmentation, and drop the
+            // version marker so the next open rebuilds it.
+            {
+                let conn = s.conn.lock().unwrap();
+                conn.execute("DELETE FROM clipboard_fts", []).unwrap();
+                conn.execute(
+                    "INSERT INTO clipboard_fts (item_id, body) \
+                     SELECT id, preview_text FROM clipboard_items",
+                    [],
+                )
+                .unwrap();
+                conn.execute("DELETE FROM sync_meta WHERE key = 'fts_index'", [])
+                    .unwrap();
+            }
+            rec.id
+        };
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.search("预算", 10).unwrap().len(), 1, "rebuilt index matches");
+        assert_eq!(s.list(10).unwrap()[0].id, id);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn merge_does_not_accept_sensitive_payloads() {
+        let s = mem();
+        let local = s
+            .insert(&ClipItem::from_text("local secret").unwrap(), None, true, "key")
+            .unwrap();
+        let base = s.changes_since(None).unwrap().pop().unwrap();
+        let remote = SyncRow {
+            id: "peer-secret".into(),
+            preview_text: "sk-from-peer".into(),
+            plain_text: Some("sk-from-peer".into()),
+            is_sensitive: true,
+            secret_kind: "key".into(),
+            hlc: tok(u64::MAX / 2),
+            ..base.clone()
+        };
+        assert!(!s.merge(&remote).unwrap(), "peer secret is not stored");
+        assert!(s.search("sk-from-peer", 10).unwrap().is_empty());
+        assert_eq!(s.list(10).unwrap().len(), 1);
+
+        // An echoed sensitive tombstone must not delete the local copy.
+        let echo = SyncRow {
+            is_deleted: true,
+            hlc: tok(u64::MAX),
+            ..base
+        };
+        assert!(!s.merge(&echo).unwrap());
+        assert_eq!(s.list(10).unwrap()[0].id, local.id);
     }
 
     #[test]
