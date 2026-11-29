@@ -125,7 +125,19 @@ fn paste_item(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Re
 fn hide_overlay(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
+        // The webview stays mounted. Tell it to drop a paste that was waiting
+        // on search, so the keystroke cannot land in the app that just focused.
+        let _ = win.emit("overlay-hidden", ());
     }
+}
+
+/// Whether the overlay is currently shown. A paste armed while search was in
+/// flight checks this and does nothing if the user already dismissed the window.
+#[tauri::command]
+fn overlay_visible(app: tauri::AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|win| win.is_visible().ok())
+        .unwrap_or(false)
 }
 
 /// Minimize the window (custom titlebar button, since the frame is frameless).
@@ -389,6 +401,7 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
 fn toggle_overlay(win: &WebviewWindow) {
     if matches!(win.is_visible(), Ok(true)) {
         let _ = win.hide();
+        let _ = win.emit("overlay-hidden", ());
     } else {
         let _ = win.show();
         let _ = win.set_focus();
@@ -781,6 +794,7 @@ pub fn run() {
             copy_item,
             paste_item,
             hide_overlay,
+            overlay_visible,
             minimize_window,
             image_data,
             get_config,
