@@ -3,6 +3,7 @@
 //! `arboard`; only the change counter is platform-specific.
 
 mod content;
+mod ocr;
 mod platform;
 mod sensitive;
 mod source;
@@ -22,6 +23,7 @@ use clipboard_rs::{
 };
 
 pub use content::{ClipItem, ClipKind};
+pub use ocr::recognize_png;
 pub use sensitive::{classify, Sensitivity};
 pub use source::{foreground_app, is_excluded_source};
 

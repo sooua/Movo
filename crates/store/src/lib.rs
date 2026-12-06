@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use movo_clipboard::ClipItem;
+use movo_clipboard::{classify, ClipItem, Sensitivity};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +113,16 @@ pub struct SyncRow {
     pub is_deleted: bool,
     pub created_at: i64,
     pub hlc: String,
+}
+
+/// What a paste should write. Image is chosen ahead of plain text so words
+/// recognized in a screenshot do not replace the picture.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PastePlan {
+    Files(Vec<String>),
+    Html { html: String, plain: String },
+    Text(String),
+    Image(Vec<u8>),
 }
 
 pub struct Store {
@@ -358,6 +368,133 @@ impl Store {
             .optional()?
             .flatten();
         Ok(html)
+    }
+
+    /// Words recognized in an image. Indexed for search and available to a
+    /// plain-text paste. Does not change `updated_at`, so a late recognition
+    /// does not reorder history. The HLC still advances so sync can ship the
+    /// text with the row.
+    ///
+    /// A private key is not stored as text. A token is stored and the image is
+    /// flagged sensitive, the same as a copied secret. `None` means there was
+    /// nothing to keep.
+    pub fn attach_recognized_text(&self, id: &str, text: &str) -> Result<Option<Record>> {
+        let clipped: String = text.trim().chars().take(2000).collect();
+        if clipped.is_empty() {
+            return Ok(None);
+        }
+        let (sensitive, secret_kind) = match ClipItem::from_text(&clipped) {
+            Some(item) => match classify(&item) {
+                Sensitivity::Blocked(_) => return Ok(None),
+                Sensitivity::Sensitive(reason) => (
+                    true,
+                    if reason == "high_entropy" {
+                        "password"
+                    } else {
+                        "key"
+                    },
+                ),
+                Sensitivity::Normal => (false, ""),
+            },
+            None => return Ok(None),
+        };
+        // Clock before the connection, matching every other mutation.
+        let hlc = self.stamp();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT kind, preview_text FROM clipboard_items WHERE id = ?1 AND is_deleted = 0",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((kind, preview)) = row else {
+            bail!("missing item");
+        };
+        if kind != "image" {
+            bail!("not an image");
+        }
+        conn.execute(
+            "UPDATE clipboard_content SET plain_text = ?1 WHERE item_id = ?2",
+            params![clipped, id],
+        )?;
+        if sensitive {
+            conn.execute(
+                "UPDATE clipboard_items SET is_sensitive = 1, secret_kind = ?1, hlc = ?2 WHERE id = ?3",
+                params![secret_kind, hlc, id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE clipboard_items SET hlc = ?1 WHERE id = ?2",
+                params![hlc, id],
+            )?;
+        }
+        conn.execute("DELETE FROM clipboard_fts WHERE item_id = ?1", params![id])?;
+        conn.execute(
+            "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
+            params![id, fts_body(preview, Some(&clipped))],
+        )?;
+        Ok(Some(fetch(&conn, id)?))
+    }
+
+    /// Clipboard payload for one item.
+    ///
+    /// `plain_only` writes text and nothing else: the stripped HTML, the file
+    /// paths, or the words recognized in an image. The default keeps files,
+    /// then HTML, then the image, and only then leftover text.
+    pub fn paste_plan(&self, id: &str, plain_only: bool) -> Result<PastePlan> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row: Option<(String, Option<String>, Option<String>, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT i.kind, c.plain_text, c.html, c.image_png \
+                 FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
+                 WHERE i.id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((kind, plain, html, png)) = row else {
+            bail!("missing item");
+        };
+        if plain_only {
+            let text = plain.unwrap_or_default();
+            let text = text.trim();
+            if text.is_empty() {
+                bail!("no plain text");
+            }
+            return Ok(PastePlan::Text(text.to_string()));
+        }
+        if kind == "files" {
+            if let Some(text) = &plain {
+                let files: Vec<String> = text
+                    .split('\n')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !files.is_empty() {
+                    return Ok(PastePlan::Files(files));
+                }
+            }
+        }
+        if let Some(html) = html {
+            if !html.trim().is_empty() {
+                return Ok(PastePlan::Html {
+                    html,
+                    plain: plain.unwrap_or_default(),
+                });
+            }
+        }
+        if let Some(png) = png {
+            if !png.is_empty() {
+                return Ok(PastePlan::Image(png));
+            }
+        }
+        if let Some(text) = plain {
+            if !text.trim().is_empty() {
+                return Ok(PastePlan::Text(text));
+            }
+        }
+        bail!("item has no text or image payload")
     }
 
     /// Soft-delete a single item.
@@ -1685,6 +1822,97 @@ mod tests {
         s.meta_set("epoch", "1").unwrap();
         s.meta_set("epoch", "2").unwrap();
         assert_eq!(s.meta_get("epoch").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn recognized_image_text_is_searchable_and_plain_paste_only() {
+        let s = mem();
+        let img = s
+            .insert(&ClipItem::from_png(vec![9, 8, 7], 12, 8), None, false, "")
+            .unwrap();
+        let updated_at = img.updated_at;
+        let rec = s
+            .attach_recognized_text(&img.id, "  发票号码  ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.plain_text.as_deref(), Some("发票号码"));
+        assert_eq!(rec.updated_at, updated_at);
+        assert!(!rec.is_sensitive);
+        let hits = s.search("发票", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, img.id);
+        assert!(matches!(
+            s.paste_plan(&img.id, false).unwrap(),
+            PastePlan::Image(png) if png == vec![9, 8, 7]
+        ));
+        assert!(matches!(
+            s.paste_plan(&img.id, true).unwrap(),
+            PastePlan::Text(text) if text == "发票号码"
+        ));
+        // No words yet: plain paste has nothing to write, the picture stays.
+        let bare = s
+            .insert(&ClipItem::from_png(vec![1], 4, 4), None, false, "")
+            .unwrap();
+        assert!(s.paste_plan(&bare.id, true).is_err());
+        assert!(matches!(
+            s.paste_plan(&bare.id, false).unwrap(),
+            PastePlan::Image(_)
+        ));
+    }
+
+    #[test]
+    fn recognized_private_key_is_not_indexed() {
+        let s = mem();
+        let img = s
+            .insert(&ClipItem::from_png(vec![1, 2, 3], 2, 2), None, false, "")
+            .unwrap();
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----";
+        assert!(s.attach_recognized_text(&img.id, key).unwrap().is_none());
+        assert!(s.search("PRIVATE", 10).unwrap().is_empty());
+        assert!(s.plain_text(&img.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn plain_paste_strips_html_and_file_lists() {
+        let s = mem();
+        let rich = ClipItem::from_rich("<b>预算</b>".into(), "预算").unwrap();
+        let rec = s.insert(&rich, None, false, "").unwrap();
+        match s.paste_plan(&rec.id, false).unwrap() {
+            PastePlan::Html { html, plain } => {
+                assert!(html.contains("预算"));
+                assert_eq!(plain, "预算");
+            }
+            other => panic!("expected html, got {other:?}"),
+        }
+        assert!(matches!(
+            s.paste_plan(&rec.id, true).unwrap(),
+            PastePlan::Text(text) if text == "预算"
+        ));
+        let files = ClipItem::from_files(vec!["/tmp/a.txt".into(), "/tmp/b.txt".into()]).unwrap();
+        let rec = s.insert(&files, None, false, "").unwrap();
+        assert!(matches!(
+            s.paste_plan(&rec.id, false).unwrap(),
+            PastePlan::Files(paths) if paths == vec!["/tmp/a.txt".to_string(), "/tmp/b.txt".to_string()]
+        ));
+        assert!(matches!(
+            s.paste_plan(&rec.id, true).unwrap(),
+            PastePlan::Text(text) if text == "/tmp/a.txt\n/tmp/b.txt"
+        ));
+    }
+
+    #[test]
+    fn recognized_token_is_flagged_sensitive() {
+        let s = mem();
+        let img = s
+            .insert(&ClipItem::from_png(vec![4, 5], 2, 2), None, false, "")
+            .unwrap();
+        let rec = s
+            .attach_recognized_text(&img.id, "sk-abcdefghijklmnopqrstuvwxyz012345")
+            .unwrap()
+            .unwrap();
+        assert!(rec.is_sensitive);
+        assert_eq!(rec.secret_kind, "key");
+        assert_eq!(s.search("abcdefghijklmnopqrstuvwxyz", 10).unwrap().len(), 1);
     }
 
     #[test]

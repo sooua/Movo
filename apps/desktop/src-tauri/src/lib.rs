@@ -9,7 +9,7 @@ use std::sync::Arc;
 use base64::Engine;
 use config::{Config, Settings};
 use movo_clipboard::{ClipItem, Sensitivity, Watcher};
-use movo_store::{HistoryScope, Record, Store};
+use movo_store::{HistoryScope, PastePlan, Record, Store};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -58,36 +58,52 @@ struct TrayItems {
     quit: tauri::menu::MenuItem<tauri::Wry>,
 }
 
-/// Place an item back on the system clipboard — text or image. Returns an error
-/// only if the item has neither payload.
-fn place_on_clipboard(id: &str, store: &Store) -> Result<(), String> {
-    // Files: re-offer the file list (CF_HDROP) so it pastes into a file manager.
-    if let Some(files) = store.files(id).map_err(|e| e.to_string())? {
-        return movo_clipboard::write_files(&files).map_err(|e| e.to_string());
+enum Placed {
+    Rich,
+    Plain,
+    Fallback,
+    Other,
+}
+
+/// Place an item back on the system clipboard. `plain_only` writes text and
+/// drops formatting, file lists, and images. When formatted paste fails, the
+/// plain text is written instead and the result is [`Placed::Fallback`].
+fn place_on_clipboard(id: &str, store: &Store, plain_only: bool) -> Result<Placed, String> {
+    match store.paste_plan(id, plain_only).map_err(|e| e.to_string())? {
+        PastePlan::Files(files) => {
+            movo_clipboard::write_files(&files).map_err(|e| e.to_string())?;
+            Ok(Placed::Other)
+        }
+        PastePlan::Html { html, plain } => match movo_clipboard::write_html(&html, &plain) {
+            Ok(()) => Ok(Placed::Rich),
+            Err(e) => {
+                let text = plain.trim();
+                if text.is_empty() {
+                    return Err(e.to_string());
+                }
+                movo_clipboard::write_text(text).map_err(|err| err.to_string())?;
+                Ok(Placed::Fallback)
+            }
+        },
+        PastePlan::Text(text) => {
+            movo_clipboard::write_text(&text).map_err(|e| e.to_string())?;
+            Ok(if plain_only { Placed::Plain } else { Placed::Other })
+        }
+        PastePlan::Image(png) => {
+            movo_clipboard::write_image(&png).map_err(|e| {
+                eprintln!("[movo] write_image failed ({} bytes): {e:#}", png.len());
+                e.to_string()
+            })?;
+            Ok(Placed::Other)
+        }
     }
-    // Rich text: restore HTML formatting, with the plain text as fallback so
-    // plain fields still receive something.
-    if let Some(html) = store.html(id).map_err(|e| e.to_string())? {
-        let plain = store.plain_text(id).map_err(|e| e.to_string())?.unwrap_or_default();
-        return movo_clipboard::write_html(&html, &plain).map_err(|e| e.to_string());
-    }
-    if let Some(text) = store.plain_text(id).map_err(|e| e.to_string())? {
-        return movo_clipboard::write_text(&text).map_err(|e| e.to_string());
-    }
-    if let Some(png) = store.image_png(id).map_err(|e| e.to_string())? {
-        return movo_clipboard::write_image(&png).map_err(|e| {
-            eprintln!("[movo] write_image failed ({} bytes): {e:#}", png.len());
-            e.to_string()
-        });
-    }
-    Err("item has no text or image payload".to_string())
 }
 
 /// Copy an item back onto the system clipboard (no auto-paste — see
 /// [`paste_item`] for the copy-and-paste path). Handles text and image items.
 #[tauri::command]
 fn copy_item(id: String, store: State<Arc<Store>>) -> Result<(), String> {
-    place_on_clipboard(&id, &store)
+    place_on_clipboard(&id, &store, false).map(|_| ())
 }
 
 #[tauri::command]
@@ -109,17 +125,38 @@ fn search_items(
         .map_err(|e| e.to_string())
 }
 
-/// Copy an item's text, hide the overlay, then simulate the paste keystroke
-/// into whatever app now has focus. Returns `true` if the keystroke was sent,
-/// `false` if input simulation was unavailable (content is still on the
-/// clipboard, so the user can paste manually).
+/// Result of a paste. `pasted` is whether the keystroke was sent. `plain` is
+/// whether the clipboard now holds text only. `fallback` means formatted paste
+/// failed and the plain text was written instead.
+#[derive(serde::Serialize)]
+struct PasteOutcome {
+    pasted: bool,
+    plain: bool,
+    fallback: bool,
+}
+
+/// Copy an item, hide the overlay, then simulate the paste keystroke into
+/// whatever app now has focus. `plain` drops formatting. `pasted` is false when
+/// input simulation was unavailable; the content is still on the clipboard.
 #[tauri::command]
-fn paste_item(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Result<bool, String> {
-    place_on_clipboard(&id, &store)?;
+fn paste_item(
+    id: String,
+    plain: Option<bool>,
+    app: tauri::AppHandle,
+    store: State<Arc<Store>>,
+) -> Result<PasteOutcome, String> {
+    let plain_only = plain.unwrap_or(false);
+    let placed = place_on_clipboard(&id, &store, plain_only)?;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
-    Ok(send_paste_keystroke())
+    let pasted = send_paste_keystroke();
+    let fallback = matches!(placed, Placed::Fallback);
+    Ok(PasteOutcome {
+        pasted,
+        plain: plain_only || fallback,
+        fallback,
+    })
 }
 
 /// Hide the window to the tray (Escape / close button / dismiss).
@@ -759,7 +796,22 @@ pub fn run() {
                     Sensitivity::Normal => (false, ""),
                 };
                 match store.insert(&item, source.as_deref(), is_sensitive, secret_kind) {
-                    Ok(rec) => {
+                    Ok(mut rec) => {
+                        // Read words out of a screenshot on this machine. A miss
+                        // leaves the image in history; it just isn't searchable.
+                        if rec.kind == "image"
+                            && rec.plain_text.as_deref().unwrap_or("").trim().is_empty()
+                        {
+                            if let movo_clipboard::ClipItem::Image { png, .. } = &item {
+                                if let Some(text) = movo_clipboard::recognize_png(png) {
+                                    match store.attach_recognized_text(&rec.id, &text) {
+                                        Ok(Some(updated)) => rec = updated,
+                                        Ok(None) => {}
+                                        Err(e) => eprintln!("[movo] ocr attach failed: {e}"),
+                                    }
+                                }
+                            }
+                        }
                         let _ = handle.emit("clip-added", rec);
                         // Push this new item to peers now, not on the next tick.
                         watch_trigger.notify_one();

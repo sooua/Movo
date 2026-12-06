@@ -513,6 +513,113 @@ test("paste sits beside the selected clip on a wide window", async ({ page }) =>
   expect(Math.abs(pasteBox!.y - rowBox!.y)).toBeLessThan(160);
 });
 
+test("Shift+Enter pastes plain text, and a failed format still pastes the text", async ({ page }) => {
+  const now = Date.now();
+  await openHistory(page, [
+    item({
+      id: "rich",
+      preview_text: "Hello world",
+      plain_text: "Hello world",
+      has_html: true,
+      created_at: now,
+      updated_at: now,
+    }),
+  ]);
+  const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
+  await expect(page.getByRole("button", { name: /纯文本/ })).toBeVisible();
+  await search.press("Shift+Enter");
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.plainFlags.slice())).toEqual([true]);
+
+  await page.getByRole("button", { name: "粘贴" }).click();
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.plainFlags.slice())).toEqual([true, false]);
+
+  await page.evaluate(() => {
+    window.__movoE2E.failNextRich = true;
+  });
+  await page.getByRole("button", { name: "粘贴" }).click();
+  await expect(page.getByRole("status")).toContainText("格式没贴上，已改为纯文本");
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.plainFlags.slice())).toEqual([true, false, true]);
+  await expect.poll(() => pastes(page)).toEqual(["rich", "rich", "rich"]);
+});
+
+test("Shift+Enter during search pastes the first match as plain text", async ({ page }) => {
+  const now = Date.now();
+  await openHistory(page, [
+    item({
+      id: "rich",
+      preview_text: "Hello world",
+      plain_text: "Hello world",
+      has_html: true,
+      created_at: now,
+      updated_at: now,
+    }),
+    item({ id: "other", preview_text: "unrelated", created_at: now - 5000, updated_at: now - 5000 }),
+  ]);
+  await page.evaluate(() => {
+    window.__movoE2E.searchDelayMs = 350;
+  });
+  const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
+  await search.fill("Hello");
+  await search.press("Shift+Enter");
+  await expect.poll(() => pastes(page)).toEqual(["rich"]);
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.plainFlags.slice())).toEqual([true]);
+});
+
+test("a screenshot is found by the words in it", async ({ page }) => {
+  const now = Date.now();
+  await openHistory(page, [
+    item({ id: "note", preview_text: "unrelated note", created_at: now - 1000, updated_at: now - 1000 }),
+    item({
+      id: "shot",
+      kind: "image",
+      preview_text: "Image 12×8",
+      plain_text: "发票号码",
+      has_image: true,
+      created_at: now,
+      updated_at: now,
+    }),
+  ]);
+  const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
+  await search.fill("发票");
+  await expect(page.getByRole("option", { name: /发票号码/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /unrelated/ })).toHaveCount(0);
+  await page.getByRole("button", { name: /纯文本/ }).click();
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.plainFlags.slice())).toEqual([true]);
+  await search.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.plainFlags.slice())).toEqual([true, false]);
+  await expect.poll(() => pastes(page)).toEqual(["shot", "shot"]);
+});
+
+test("plain paste of an image without words says there is nothing to paste", async ({ page }) => {
+  await openHistory(page, [
+    item({
+      id: "shot",
+      kind: "image",
+      preview_text: "Image 4×4",
+      plain_text: null,
+      has_image: true,
+    }),
+  ]);
+  await expect(page.getByRole("button", { name: /纯文本/ })).toHaveCount(0);
+  await page.getByRole("combobox", { name: "搜索剪贴板历史…" }).press("Shift+Enter");
+  await expect(page.getByRole("status")).toContainText("这张图没有可粘贴的文字");
+  await expect.poll(() => pastes(page)).toEqual([]);
+});
+
+test("the lock and update rows say what they actually do", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByRole("button", { name: "设置" }).click();
+  await expect(page.getByText("只挡住窗口。历史文件未加密。")).toBeVisible();
+  await expect(page.getByText("未签名时请到发布页下载")).toBeVisible();
+  await page.evaluate(() => {
+    window.__movoE2E.updateMode = "object";
+  });
+  await page.getByRole("button", { name: "检查更新" }).click();
+  const notice = page.locator(".notice");
+  await expect(notice).toHaveText("未签名时请到发布页下载");
+  await expect(notice).not.toContainText("object Object");
+});
+
 test("narrow window keeps paste reachable and reduced motion removes transitions", async ({ page }) => {
   await openHistory(page, history());
   await page.setViewportSize({ width: 520, height: 700 });

@@ -80,10 +80,13 @@ let overlayHidden = false;
 
 const e2e = {
   pastes: [] as string[],
+  plainFlags: [] as boolean[],
   copies: [] as string[],
   hides: 0,
   failNextPaste: false,
+  failNextRich: false,
   pasteReturnsFalse: false,
+  updateMode: "" as "" | "object" | "unsigned",
   failSearch: false,
   pasteDelayMs: 0,
   searchDelayMs: 0,
@@ -222,19 +225,31 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return search("", Number(args.limit ?? 200), String(args.filter ?? "all"));
     case "paste_item": {
       const id = String(args.id);
+      const plain = Boolean(args.plain);
       return (async () => {
         if (e2e.pasteDelayMs) await new Promise((r) => setTimeout(r, e2e.pasteDelayMs));
-        if (!activeItems().some((it) => it.id === id)) throw new Error("missing item");
+        const it = activeItems().find((row) => row.id === id);
+        if (!it) throw new Error("missing item");
         if (e2e.failNextPaste) {
           e2e.failNextPaste = false;
           throw new Error("clipboard busy");
         }
         if (e2e.pasteReturnsFalse) {
           e2e.pasteReturnsFalse = false;
-          return false;
+          return { pasted: false, plain, fallback: false };
+        }
+        const text = (it.plain_text ?? "").trim();
+        if (plain && !text) throw new Error("no plain text");
+        if (!plain && e2e.failNextRich && it.has_html) {
+          e2e.failNextRich = false;
+          if (!text) throw new Error("no plain text");
+          e2e.pastes.push(id);
+          e2e.plainFlags.push(true);
+          return { pasted: true, plain: true, fallback: true };
         }
         e2e.pastes.push(id);
-        return true;
+        e2e.plainFlags.push(plain);
+        return { pasted: true, plain, fallback: false };
       })();
     }
     case "copy_item": {

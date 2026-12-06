@@ -876,6 +876,10 @@ button.home-btn {
   max-width: 100%;
   height: auto;
 }
+.ocr-text {
+  margin: 12px 0 0;
+  color: var(--fg-3);
+}
 .detail-actions {
   display: flex;
   flex-wrap: wrap;

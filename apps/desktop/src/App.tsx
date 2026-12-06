@@ -46,6 +46,17 @@ type Filter = "all" | "text" | "url" | "image" | "files" | "favorite" | "key" | 
 type Theme = "light" | "dark";
 type Phase = "loading" | "ready" | "error";
 type Notice = { text: string; actionLabel?: string; onAction?: () => void };
+interface PasteOutcome {
+  pasted: boolean;
+  plain: boolean;
+  fallback: boolean;
+}
+
+function canPastePlain(it: Item): boolean {
+  const text = it.plain_text?.trim() ?? "";
+  if (!text) return false;
+  return it.has_html || it.kind === "files" || it.kind === "image";
+}
 
 interface Config {
   hotkey: string | null;
@@ -167,6 +178,7 @@ export function App() {
   const [tick, setTick] = useState(0);
   const [now, setNow] = useState(() => Date.now());
   const [armPaste, setArmPaste] = useState(false);
+  const armPlain = useRef(false);
   const [pasteBusy, setPasteBusy] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [lang, setLang] = useState<Lang>(loadLang());
@@ -327,6 +339,7 @@ export function App() {
 
   function disarmPaste() {
     suppressArmedPaste.current = true;
+    armPlain.current = false;
     setArmPaste(false);
   }
 
@@ -340,7 +353,7 @@ export function App() {
     void (async () => {
       const shown = await invoke<boolean>("overlay_visible");
       if (suppressArmedPaste.current || !shown) return;
-      if (it) void activate(it);
+      if (it) void activate(it, armPlain.current);
     })();
     // activate/flash close over the render that observed fresh results.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -350,21 +363,24 @@ export function App() {
     listRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
   }, [selected, visible]);
 
-  async function activate(it: Item) {
+  async function activate(it: Item, plain = false) {
     if (pasting.current) return;
     pasting.current = true;
     setPasteBusy(true);
     try {
-      const pasted = await invoke<boolean>("paste_item", { id: it.id });
-      if (!pasted) {
-        flash(tr("paste_manual"));
+      const result = await invoke<PasteOutcome>("paste_item", { id: it.id, plain });
+      if (result.fallback) {
+        flash(tr(result.pasted ? "paste_plain_fallback" : "paste_plain_manual"));
+      } else if (!result.pasted) {
+        flash(tr(plain ? "paste_plain_manual" : "paste_manual"));
         // On macOS auto-paste needs Accessibility permission; guide the user.
         // The command returns true off macOS, so this never fires elsewhere.
         const trusted = await invoke<boolean>("accessibility_trusted");
         if (!trusted) setNeedsAx(true);
       }
-    } catch {
-      flash(tr("paste_failed"));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      flash(msg.includes("no plain") ? tr("paste_plain_none") : tr("paste_failed"));
     } finally {
       pasting.current = false;
       setPasteBusy(false);
@@ -483,13 +499,15 @@ export function App() {
       if (it) void copyOnly(it);
     } else if (e.key === "Enter") {
       e.preventDefault();
+      const plain = e.shiftKey;
       if (!resultsReady) {
+        armPlain.current = plain;
         suppressArmedPaste.current = false;
         setArmPaste(true);
         return;
       }
       const it = visible[selected];
-      if (it) void activate(it);
+      if (it) void activate(it, plain);
     } else if (e.key === "Escape") {
       e.preventDefault();
       disarmPaste();
@@ -504,7 +522,7 @@ export function App() {
       e.preventDefault();
       if (!resultsReady) return;
       const it = visible[Number(e.key) - 1];
-      if (it) void activate(it);
+      if (it) void activate(it, false);
     } else if ((e.key === "Delete" || e.key === "Backspace") && (e.metaKey || e.ctrlKey)) {
       // Ctrl/Cmd+Backspace deletes a word in the search box. Only treat it as
       // "delete the selected clip" when that box is empty.
@@ -756,6 +774,9 @@ export function App() {
                           : "kind_text";
                   const label = [
                     it.preview_text,
+                    it.kind === "image" && it.plain_text && it.plain_text !== it.preview_text
+                      ? it.plain_text
+                      : "",
                     tr(kindKey),
                     it.is_pinned ? tr("pin") : "",
                     it.is_favorite ? tr("favorite") : "",
@@ -772,7 +793,7 @@ export function App() {
                       aria-label={label}
                       className={i === selected ? "row selected" : "row"}
                       onClick={() => pick(i)}
-                      onDoubleClick={() => void activate(it)}
+                      onDoubleClick={() => void activate(it, false)}
                     >
                       <span className={i < 9 ? "idx hot" : "idx"}>{i + 1}</span>
                       <span className="kind">
@@ -781,7 +802,9 @@ export function App() {
                       {it.has_image ? (
                         <span className="preview preview-img">
                           <RowThumb id={it.id} />
-                          <span className="preview-caption">{it.preview_text || tr(kindKey)}</span>
+                          <span className="preview-caption">
+                            {(it.kind === "image" && it.plain_text) || it.preview_text || tr(kindKey)}
+                          </span>
                         </span>
                       ) : (
                         <span className="preview">{it.preview_text}</span>
@@ -867,7 +890,7 @@ function Detail({
   pasteBusy: boolean;
   copyShortcut: string;
   tr: (k: Key) => string;
-  onPaste: (it: Item) => void;
+  onPaste: (it: Item, plain?: boolean) => void;
   onCopy: (it: Item) => void;
   onStar: (id: string) => void;
   onPin: (id: string) => void;
@@ -899,9 +922,21 @@ function Detail({
         )}
       </div>
       <div className="detail-actions">
-        <button type="button" className="chip active" disabled={pasteBusy} onClick={() => onPaste(item)}>
+        <button type="button" className="chip active" disabled={pasteBusy} onClick={() => onPaste(item, false)}>
           <CornerDownLeft size={15} /> {tr("hint_paste")}
         </button>
+        {canPastePlain(item) && (
+          <button
+            type="button"
+            className="chip"
+            disabled={pasteBusy}
+            aria-keyshortcuts="Shift+Enter"
+            onClick={() => onPaste(item, true)}
+          >
+            {tr("paste_plain")}
+            <kbd>Shift+↵</kbd>
+          </button>
+        )}
         <button
           type="button"
           className="chip"
@@ -933,7 +968,10 @@ function Detail({
       </div>
       <div className="detail-body">
         {item.has_image ? (
-          <ImagePreview id={item.id} alt={item.preview_text || tr("kind_image")} />
+          <>
+            <ImagePreview id={item.id} alt={item.plain_text || item.preview_text || tr("kind_image")} />
+            {item.plain_text && <p className="ocr-text">{item.plain_text}</p>}
+          </>
         ) : item.kind === "files" ? (
           <ul className="file-list">
             {(item.plain_text ?? "").split("\n").map((path, i) => (
@@ -1009,6 +1047,11 @@ function UpdateRow({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) =
     getVersion().then(setVer).catch(() => {});
   }, []);
 
+  function updateFailure(e: unknown): string {
+    const raw = e instanceof Error ? e.message : typeof e === "string" ? e : "";
+    if (!raw || /sign|pubkey|minisign|unsigned/i.test(raw)) return tr("update_unsigned");
+    return `${tr("update_error")}: ${raw}`;
+  }
   async function doCheck() {
     setStatus("checking");
     try {
@@ -1021,7 +1064,7 @@ function UpdateRow({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) =
       }
     } catch (e) {
       setStatus("idle");
-      flash(`${tr("update_error")}: ${e}`);
+      flash(updateFailure(e));
     }
   }
   async function doInstall() {
@@ -1033,7 +1076,7 @@ function UpdateRow({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) =
       await relaunch();
     } catch (e) {
       setStatus("available");
-      flash(`${tr("update_error")}: ${e}`);
+      flash(updateFailure(e));
     }
   }
 
@@ -1050,6 +1093,7 @@ function UpdateRow({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) =
       <div className="set-row-label">
         <span className="set-row-title">{tr("updates")}</span>
         {desc && <span className="set-row-desc">{desc}</span>}
+        <span className="set-row-desc">{tr("update_unsigned")}</span>
       </div>
       <div className="set-row-ctl">
         {status === "available" ? (

@@ -27,8 +27,8 @@ pub enum Sensitivity {
 pub fn classify(item: &ClipItem) -> Sensitivity {
     let text = match item {
         ClipItem::Text(s) | ClipItem::Url(s) | ClipItem::Rich { plain: s, .. } => s.as_str(),
-        // ponytail: images aren't scanned yet. Add OCR/QR scanning only if a
-        // real need shows up — it's expensive and out of scope for phase 4.
+        // The image bytes are not a secret by themselves. Recognized text is
+        // classified before it is indexed (`Store::attach_recognized_text`).
         // File paths aren't secrets — stored as-is.
         ClipItem::Image { .. } | ClipItem::Files(_) => return Sensitivity::Normal,
     };
