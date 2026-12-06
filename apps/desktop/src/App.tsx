@@ -344,6 +344,14 @@ export function App() {
       setPasteBusy(false);
     }
   }
+  async function copyOnly(it: Item) {
+    try {
+      await invoke("copy_item", { id: it.id });
+      flash(tr("copied"));
+    } catch {
+      flash(tr("copy_failed"));
+    }
+  }
   async function undoDelete(id: string) {
     try {
       const ok = await invoke<boolean>("restore_item", { id });
@@ -437,6 +445,16 @@ export function App() {
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       pick(Math.max(0, selected - 1));
+    } else if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "c") {
+      if (inSearch) {
+        const field = searchRef.current;
+        const start = field?.selectionStart ?? 0;
+        const end = field?.selectionEnd ?? 0;
+        if (field && end > start) return;
+      }
+      e.preventDefault();
+      const it = visible[selected];
+      if (it) void copyOnly(it);
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (!resultsReady) {
@@ -449,7 +467,13 @@ export function App() {
     } else if (e.key === "Escape") {
       e.preventDefault();
       disarmPaste();
-      invoke("hide_overlay");
+      // A miss is the common case. Clear it and stay open; close only when
+      // there is nothing left to clear.
+      if ((searchRef.current?.value ?? "").length > 0) {
+        setQuery("");
+        return;
+      }
+      void invoke("hide_overlay");
     } else if ((e.metaKey || e.ctrlKey) && e.key >= "1" && e.key <= "9") {
       e.preventDefault();
       if (!resultsReady) return;
@@ -565,39 +589,59 @@ export function App() {
       ) : (
         <div className="body">
           <div className="left">
-            <input
-              ref={searchRef}
-              className="search"
-              role="combobox"
-              aria-autocomplete="list"
-              aria-expanded={resultsReady}
-              aria-controls="history-list"
-              aria-activedescendant={visible[selected] ? `clip-${visible[selected].id}` : undefined}
-              aria-label={tr("search")}
-              autoFocus
-              placeholder={tr("search")}
-              value={query}
-              onChange={(e) => {
-                setArmPaste(false);
-                setQuery(e.target.value);
-              }}
-            />
-            <div className="filters" role="toolbar" aria-label={tr("nav_history")}>
-              {filters.map((f) => (
+            <div className="search-row">
+              <input
+                ref={searchRef}
+                className="search"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={resultsReady}
+                aria-controls="history-list"
+                aria-activedescendant={visible[selected] ? `clip-${visible[selected].id}` : undefined}
+                aria-label={tr("search")}
+                autoFocus
+                placeholder={tr("search")}
+                value={query}
+                onChange={(e) => {
+                  setArmPaste(false);
+                  setQuery(e.target.value);
+                }}
+              />
+              {query.length > 0 && (
                 <button
                   type="button"
-                  key={f}
-                  className={filter === f ? "chip active" : "chip"}
-                  aria-pressed={filter === f}
+                  className="search-clear"
+                  aria-label={tr("clear_search")}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
-                    setFilter(f);
-                    selectedIdRef.current = null;
-                    setSelected(0);
+                    disarmPaste();
+                    setQuery("");
+                    searchRef.current?.focus();
                   }}
                 >
-                  {tr(filterLabel[f])}
+                  <X size={14} />
                 </button>
-              ))}
+              )}
+            </div>
+            <div className="filters" role="toolbar" aria-label={tr("nav_history")}>
+              <div className="filter-scroll">
+                {filters.map((f) => (
+                  <button
+                    type="button"
+                    key={f}
+                    className={filter === f ? "chip active" : "chip"}
+                    aria-pressed={filter === f}
+                    onClick={(e) => {
+                      setFilter(f);
+                      selectedIdRef.current = null;
+                      setSelected(0);
+                      e.currentTarget.scrollIntoView({ inline: "nearest", block: "nearest" });
+                    }}
+                  >
+                    {tr(filterLabel[f])}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 className="chip snippet-add"
@@ -709,8 +753,10 @@ export function App() {
               item={phase === "error" ? undefined : visible[selected]}
               now={now}
               pasteBusy={pasteBusy}
+              copyShortcut={os === "macos" ? "⌘C" : "Ctrl+C"}
               tr={tr}
               onPaste={activate}
+              onCopy={copyOnly}
               onStar={star}
               onPin={pin}
               onDelete={del}
@@ -761,8 +807,10 @@ function Detail({
   item,
   now,
   pasteBusy,
+  copyShortcut,
   tr,
   onPaste,
+  onCopy,
   onStar,
   onPin,
   onDelete,
@@ -770,8 +818,10 @@ function Detail({
   item: Item | undefined;
   now: number;
   pasteBusy: boolean;
+  copyShortcut: string;
   tr: (k: Key) => string;
   onPaste: (it: Item) => void;
+  onCopy: (it: Item) => void;
   onStar: (id: string) => void;
   onPin: (id: string) => void;
   onDelete: (id: string) => void;
@@ -819,6 +869,15 @@ function Detail({
       <div className="detail-actions">
         <button type="button" className="chip active" disabled={pasteBusy} onClick={() => onPaste(item)}>
           <CornerDownLeft size={15} /> {tr("hint_paste")}
+        </button>
+        <button
+          type="button"
+          className="chip"
+          aria-keyshortcuts="Control+C Meta+C"
+          onClick={() => onCopy(item)}
+        >
+          {tr("copy")}
+          <kbd>{copyShortcut}</kbd>
         </button>
         <button
           type="button"
