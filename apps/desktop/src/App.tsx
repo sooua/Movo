@@ -168,6 +168,7 @@ function prettyAccel(accel: string, os: string): string {
 
 export function App() {
   const [items, setItems] = useState<Item[]>([]);
+  const [truncated, setTruncated] = useState(false);
   const [query, setQuery] = useState("");
   const [resultQuery, setResultQuery] = useState("");
   const [resultFilter, setResultFilter] = useState<Filter>("all");
@@ -233,9 +234,14 @@ export function App() {
     let alive = true;
     const timer = window.setTimeout(async () => {
       try {
-        const rows = await invoke<Item[]>("search_items", { query, limit: 200, filter });
+        const page = await invoke<{ items: Item[]; truncated: boolean }>("search_items", {
+          query,
+          limit: 200,
+          filter,
+        });
         if (!alive) return;
-        setItems(rows);
+        setItems(page.items);
+        setTruncated(page.truncated);
         setResultQuery(query);
         setResultFilter(filter);
         setPhase("ready");
@@ -564,7 +570,9 @@ export function App() {
           <span className="brand">Movo</span>
         </button>
         <span className="count" data-tauri-drag-region>
-          {phase === "loading" && items.length === 0 ? "" : `${visible.length} ${tr("items")}`}
+          {phase === "loading" && items.length === 0
+            ? ""
+            : `${visible.length}${resultsReady && truncated ? "+" : ""} ${tr("items")}`}
         </span>
         {paused && (
           <span className="pause-badge" title={tr("paused")} data-tauri-drag-region>
@@ -815,6 +823,11 @@ export function App() {
                   );
                 })}
             </ul>
+            {resultsReady && truncated && (
+              <p className="more" role="status">
+                {tf(lang, query.trim() ? "more_search" : "more_history", { n: 200 })}
+              </p>
+            )}
           </div>
           {phase !== "error" && visible[selected] && (
             <div className="right">
@@ -1791,24 +1804,27 @@ function Devices({ tr, lang, flash }: { tr: (k: Key) => string; lang: Lang; flas
       </ul>
       {pairing ? (
         <div className="pair-show">
-          <label className="set-label">{tr("code_label")}</label>
-          <div className="pair-code">{pairing.code}</div>
-          <label className="set-label">{tr("token_label")}</label>
-          <textarea className="search pair-token" readOnly rows={3} value={pairing.token} />
+          <label id="pair-code-label" className="set-label">{tr("code_label")}</label>
+          <div className="pair-code" aria-labelledby="pair-code-label">{pairing.code}</div>
+          <label className="set-label" htmlFor="pair-share-token">{tr("token_label")}</label>
+          <textarea id="pair-share-token" className="search pair-token" readOnly rows={3} value={pairing.token} />
           <span className="set-label">{tr("waiting_join")}</span>
         </div>
       ) : showJoin ? (
         <div className="pair-join">
-          <label className="set-label">{tr("paste_token")}</label>
+          <label className="set-label" htmlFor="pair-token">{tr("paste_token")}</label>
           <textarea
+            id="pair-token"
             className="search pair-token"
             rows={3}
             value={joinToken}
             placeholder={tr("token_label")}
             onChange={(e) => setJoinToken(e.target.value)}
           />
+          <label className="set-label" htmlFor="pair-code">{tr("six_digit")}</label>
           <div className="excl-add">
             <input
+              id="pair-code"
               className="search"
               value={joinCode}
               placeholder={tr("six_digit")}

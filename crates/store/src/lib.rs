@@ -279,6 +279,21 @@ impl Store {
         Ok(rows)
     }
 
+    /// [`search_scoped`] plus whether a row exists past `limit`. The extra row
+    /// is not returned.
+    pub fn search_page(
+        &self,
+        query: &str,
+        limit: u32,
+        scope: &HistoryScope,
+    ) -> Result<(Vec<Record>, bool)> {
+        let limit = limit.max(1);
+        let mut rows = self.search_scoped(query, limit.saturating_add(1), scope)?;
+        let truncated = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        Ok((rows, truncated))
+    }
+
     /// Most-recent-first history, favorites floated to the top.
     pub fn list(&self, limit: u32) -> Result<Vec<Record>> {
         self.list_scoped(limit, &HistoryScope::default())
@@ -719,6 +734,33 @@ impl Store {
                      WHERE id = ?1",
                     params![row.id, row.is_favorite, row.is_deleted, updated, row.hlc, row.is_pinned],
                 )?;
+                // Recognition can finish after the image was already synced.
+                // Fill text only when this device has none, then reindex.
+                if let Some(text) = row.plain_text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                {
+                    let current: Option<String> = conn
+                        .query_row(
+                            "SELECT plain_text FROM clipboard_content WHERE item_id = ?1",
+                            params![row.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    if current.as_deref().unwrap_or("").trim().is_empty() {
+                        conn.execute(
+                            "UPDATE clipboard_content SET plain_text = ?1 WHERE item_id = ?2",
+                            params![text, row.id],
+                        )?;
+                        conn.execute(
+                            "DELETE FROM clipboard_fts WHERE item_id = ?1",
+                            params![row.id],
+                        )?;
+                        conn.execute(
+                            "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
+                            params![row.id, fts_body(row.preview_text.clone(), Some(text))],
+                        )?;
+                    }
+                }
                 Ok(true)
             }
             None => {
@@ -1913,6 +1955,61 @@ mod tests {
         assert!(rec.is_sensitive);
         assert_eq!(rec.secret_kind, "key");
         assert_eq!(s.search("abcdefghijklmnopqrstuvwxyz", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_page_reports_a_row_past_the_limit() {
+        let s = mem();
+        for (i, text) in ["oldest", "middle", "newest"].iter().enumerate() {
+            let rec = s
+                .insert(&ClipItem::from_text(text).unwrap(), None, false, "")
+                .unwrap();
+            // Stamp distinct times so the limit drops the oldest, not a tie.
+            // Drop the guard before the next insert or search, which lock too.
+            {
+                let conn = s.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE clipboard_items SET updated_at = ?1 WHERE id = ?2",
+                    params![1000 + i as i64, rec.id],
+                )
+                .unwrap();
+            }
+        }
+        let (page, truncated) = s.search_page("", 2, &HistoryScope::default()).unwrap();
+        assert!(truncated);
+        assert_eq!(page.len(), 2);
+        assert!(page.iter().all(|r| r.preview_text != "oldest"));
+        let (all, truncated) = s.search_page("", 10, &HistoryScope::default()).unwrap();
+        assert!(!truncated);
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn merge_fills_image_text_that_arrives_later() {
+        let s = mem();
+        let img = s
+            .insert(&ClipItem::from_png(vec![9, 8, 7], 12, 8), None, false, "")
+            .unwrap();
+        let early = s.changes_since(None).unwrap().pop().unwrap();
+        let peer = mem();
+        assert!(peer.merge(&early).unwrap());
+        assert!(peer.plain_text(&img.id).unwrap().is_none());
+
+        s.attach_recognized_text(&img.id, "发票号码").unwrap();
+        let later = s
+            .changes_since(Some(&early.hlc))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == img.id)
+            .unwrap();
+        assert_eq!(later.plain_text.as_deref(), Some("发票号码"));
+        assert!(peer.merge(&later).unwrap());
+        assert_eq!(peer.plain_text(&img.id).unwrap().as_deref(), Some("发票号码"));
+        assert_eq!(peer.search("发票", 10).unwrap().len(), 1);
+
+        // An older envelope must not wipe the words that already landed.
+        assert!(!peer.merge(&early).unwrap());
+        assert_eq!(peer.plain_text(&img.id).unwrap().as_deref(), Some("发票号码"));
     }
 
     #[test]

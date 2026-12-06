@@ -153,7 +153,7 @@ function matches(it: Item, filter: string): boolean {
   return it.kind === filter;
 }
 
-function search(query: string, limit: number, filter = "all"): Item[] {
+function search(query: string, limit: number, filter = "all"): { items: Item[]; truncated: boolean } {
   const q = query.trim().toLowerCase();
   let rows = activeItems().filter((it) => matches(it, filter));
   if (q) {
@@ -162,7 +162,11 @@ function search(query: string, limit: number, filter = "all"): Item[] {
       return hay.includes(q);
     });
   }
-  return rows.sort(byRecency).slice(0, limit).map(publicItem);
+  const matched = rows.sort(byRecency);
+  return {
+    items: matched.slice(0, limit).map(publicItem),
+    truncated: matched.length > limit,
+  };
 }
 
 function toLimit(n: number | null | undefined): number | null {
@@ -222,7 +226,7 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       })();
     }
     case "list_items":
-      return search("", Number(args.limit ?? 200), String(args.filter ?? "all"));
+      return search("", Number(args.limit ?? 200), String(args.filter ?? "all")).items;
     case "paste_item": {
       const id = String(args.id);
       const plain = Boolean(args.plain);

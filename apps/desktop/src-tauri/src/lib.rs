@@ -111,18 +111,26 @@ fn list_items(limit: Option<u32>, store: State<Arc<Store>>) -> Result<Vec<Record
     store.list(limit.unwrap_or(200)).map_err(|e| e.to_string())
 }
 
-/// Full-text search over history (FTS5). Blank query returns the full list.
+/// One page of history. `truncated` means a row exists past `limit`.
+#[derive(serde::Serialize)]
+struct SearchPage {
+    items: Vec<Record>,
+    truncated: bool,
+}
+
+/// Full-text search over history (FTS5). Blank query returns the latest page.
 #[tauri::command]
 fn search_items(
     query: String,
     limit: Option<u32>,
     filter: Option<String>,
     store: State<Arc<Store>>,
-) -> Result<Vec<Record>, String> {
+) -> Result<SearchPage, String> {
     let scope = HistoryScope::from_filter(filter.as_deref().unwrap_or(""));
-    store
-        .search_scoped(&query, limit.unwrap_or(200), &scope)
-        .map_err(|e| e.to_string())
+    let (items, truncated) = store
+        .search_page(&query, limit.unwrap_or(200), &scope)
+        .map_err(|e| e.to_string())?;
+    Ok(SearchPage { items, truncated })
 }
 
 /// Result of a paste. `pasted` is whether the keystroke was sent. `plain` is
@@ -796,25 +804,44 @@ pub fn run() {
                     Sensitivity::Normal => (false, ""),
                 };
                 match store.insert(&item, source.as_deref(), is_sensitive, secret_kind) {
-                    Ok(mut rec) => {
-                        // Read words out of a screenshot on this machine. A miss
-                        // leaves the image in history; it just isn't searchable.
-                        if rec.kind == "image"
-                            && rec.plain_text.as_deref().unwrap_or("").trim().is_empty()
-                        {
-                            if let movo_clipboard::ClipItem::Image { png, .. } = &item {
-                                if let Some(text) = movo_clipboard::recognize_png(png) {
-                                    match store.attach_recognized_text(&rec.id, &text) {
-                                        Ok(Some(updated)) => rec = updated,
+                    Ok(rec) => {
+                        // Show the image immediately. Recognition runs beside
+                        // capture so the next copy is not stuck behind it.
+                        let png = match &item {
+                            movo_clipboard::ClipItem::Image { png, .. }
+                                if rec.kind == "image"
+                                    && rec
+                                        .plain_text
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .is_empty() =>
+                            {
+                                Some(png.clone())
+                            }
+                            _ => None,
+                        };
+                        let id = rec.id.clone();
+                        let _ = handle.emit("clip-added", rec);
+                        if let Some(png) = png {
+                            let store = store.clone();
+                            let handle = handle.clone();
+                            let trigger = watch_trigger.clone();
+                            std::thread::spawn(move || {
+                                if let Some(text) = movo_clipboard::recognize_png(&png) {
+                                    match store.attach_recognized_text(&id, &text) {
+                                        Ok(Some(updated)) => {
+                                            let _ = handle.emit("clip-added", updated);
+                                        }
                                         Ok(None) => {}
                                         Err(e) => eprintln!("[movo] ocr attach failed: {e}"),
                                     }
                                 }
-                            }
+                                trigger.notify_one();
+                            });
+                        } else {
+                            watch_trigger.notify_one();
                         }
-                        let _ = handle.emit("clip-added", rec);
-                        // Push this new item to peers now, not on the next tick.
-                        watch_trigger.notify_one();
                         // Enforce retention as history grows (cheap no-op when
                         // under the limits).
                         let cfg = watch_settings.get();

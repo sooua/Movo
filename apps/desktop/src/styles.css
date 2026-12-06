@@ -523,6 +523,14 @@ button.home-btn {
 .act.fav {
   color: var(--accent);
 }
+.more {
+  flex: none;
+  margin: 0;
+  padding: 8px 14px 12px;
+  color: var(--fg-3);
+  font-size: 12px;
+  text-align: center;
+}
 .empty {
   display: flex;
   flex-direction: column;

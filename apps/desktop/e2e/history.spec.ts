@@ -448,8 +448,12 @@ test("a filter reaches clips older than the recent page, and Enter pastes that c
   await openHistory(page, [item({ id: "seed", preview_text: "seed" })]);
   await replaceItems(page, rows);
   await expect(page.getByRole("option", { name: /note 0/ })).toBeVisible();
+  await expect(page.getByRole("status")).toContainText("只显示最近 200 条，更早的用搜索");
+  await expect(page.locator(".count")).toHaveText("200+ 项");
   await expect(page.getByRole("option", { name: /whiteboard\.png/ })).toHaveCount(0);
   await page.getByRole("button", { name: "图片" }).click();
+  await expect(page.getByRole("status")).toHaveCount(0);
+  await expect(page.locator(".count")).toHaveText("1 项");
   const image = page.getByRole("option", { name: /whiteboard\.png/ });
   await expect(image).toBeVisible();
   await expect(image).toContainText("whiteboard.png");
@@ -604,6 +608,15 @@ test("plain paste of an image without words says there is nothing to paste", asy
   await page.getByRole("combobox", { name: "搜索剪贴板历史…" }).press("Shift+Enter");
   await expect(page.getByRole("status")).toContainText("这张图没有可粘贴的文字");
   await expect.poll(() => pastes(page)).toEqual([]);
+});
+
+test("pairing fields use their visible labels", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", { name: "设备" }).click();
+  await page.getByRole("button", { name: "输入配对码" }).click();
+  await expect(page.getByRole("textbox", { name: "粘贴对方设备的令牌" })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "6 位配对码" })).toBeVisible();
 });
 
 test("the lock and update rows say what they actually do", async ({ page }) => {
