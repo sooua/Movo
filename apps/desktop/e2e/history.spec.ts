@@ -337,6 +337,65 @@ test("keyboard moves the selection and Enter pastes that row", async ({ page }) 
   await expect.poll(() => pastes(page)).toEqual(["fav"]);
 });
 
+test("Escape clears a search before it closes the window", async ({ page }) => {
+  await openHistory(page, history());
+  const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
+  await search.fill("没有这段");
+  await expect(page.getByRole("status")).toContainText("没有匹配");
+  await search.press("Escape");
+  await expect(search).toHaveValue("");
+  await expect(page.getByRole("option", { name: /deploy checklist/ })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.hides)).toBe(0);
+  await search.press("Escape");
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.hides)).toBe(1);
+});
+
+test("the clear button empties the search and brings the list back", async ({ page }) => {
+  await openHistory(page, history());
+  const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
+  await search.fill("预算");
+  await expect(page.getByRole("option", { name: /old note/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "清除搜索" }).click();
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
+  await expect(page.getByRole("option", { name: /old note/ })).toBeVisible();
+});
+
+test("copy puts the item on the clipboard without pasting or closing", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByRole("button", { name: /复制/ }).click();
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.copies.slice())).toEqual(["pin"]);
+  await expect.poll(() => pastes(page)).toEqual([]);
+  await expect(page.getByRole("status")).toContainText("已复制");
+  await expect(page.getByRole("option", { name: /deploy checklist/ })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.hides)).toBe(0);
+});
+
+test("Ctrl+C copies the selected clip, unless the search text itself is selected", async ({ page }) => {
+  await openHistory(page, history());
+  const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
+  await search.press("Control+c");
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.copies.slice())).toEqual(["pin"]);
+  await search.fill("预算");
+  await expect(page.getByRole("option", { name: /明天开会讨论预算/ })).toBeVisible();
+  await search.selectText();
+  await search.press("Control+c");
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.copies.slice())).toEqual(["pin"]);
+});
+
+test("filters stay on one row and every filter remains reachable", async ({ page }) => {
+  await openHistory(page, history());
+  const toolbar = page.getByRole("toolbar", { name: "历史" });
+  const all = page.getByRole("button", { name: "全部" });
+  const toolbarBox = await toolbar.boundingBox();
+  const allBox = await all.boundingBox();
+  expect(toolbarBox && allBox && toolbarBox.height).toBeLessThan(allBox!.height + 18);
+  await expect(page.getByRole("button", { name: "新建片段" })).toBeVisible();
+  await page.getByRole("button", { name: "密码" }).click();
+  await expect(page.getByRole("button", { name: "密码" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("status")).toContainText("这个筛选下没有内容");
+});
+
 test("narrow window keeps paste reachable and reduced motion removes transitions", async ({ page }) => {
   await openHistory(page, history());
   await page.setViewportSize({ width: 520, height: 700 });
@@ -360,6 +419,8 @@ declare global {
       pasteDelayMs: number;
       searchDelayMs: number;
       failNextHotkey: boolean;
+      copies: string[];
+      hides: number;
       hideOverlay: () => void;
       showOverlay: () => void;
     };

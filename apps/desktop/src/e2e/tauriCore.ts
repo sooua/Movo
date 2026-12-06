@@ -80,6 +80,8 @@ let overlayHidden = false;
 
 const e2e = {
   pastes: [] as string[],
+  copies: [] as string[],
+  hides: 0,
   failNextPaste: false,
   pasteReturnsFalse: false,
   failSearch: false,
@@ -88,6 +90,7 @@ const e2e = {
   failNextHotkey: false,
   hideOverlay() {
     overlayHidden = true;
+    e2e.hides += 1;
     emit("overlay-hidden");
   },
   showOverlay() {
@@ -206,8 +209,12 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
         return true;
       })();
     }
-    case "copy_item":
+    case "copy_item": {
+      const id = String(args.id);
+      if (!activeItems().some((it) => it.id === id)) throw new Error("missing item");
+      e2e.copies.push(id);
       return null;
+    }
     case "delete_item": {
       const id = String(args.id);
       const it = db.items.find((row) => row.id === id && !row.deleted);

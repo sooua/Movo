@@ -201,6 +201,39 @@ button.home-btn {
 }
 
 /* search */
+.search-row {
+  position: relative;
+  margin: 14px 14px 8px;
+}
+.search-row .search {
+  width: 100%;
+  margin: 0;
+  padding-right: 34px;
+}
+.search-clear {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.search-clear:hover {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+.search-clear:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 .search {
   margin: 14px 14px 8px;
   padding: 9px 12px;
@@ -311,7 +344,23 @@ button.home-btn {
   display: flex;
   gap: 6px;
   padding: 0 14px 10px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
+  min-width: 0;
+}
+.filter-scroll {
+  display: flex;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.filter-scroll::-webkit-scrollbar {
+  display: none;
+}
+.filter-scroll .chip {
+  padding: 6px 8px;
 }
 .chip {
   display: inline-flex;
@@ -847,8 +896,7 @@ button.home-btn {
   .detail-body {
     max-height: 96px;
   }
-  .filters {
-    flex-wrap: nowrap;
+  .filter-scroll {
     overflow-x: auto;
   }
   .hints {
