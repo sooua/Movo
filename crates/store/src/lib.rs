@@ -25,6 +25,37 @@ pub const SYNC_VERSION: u8 = 1;
 /// deleted item may resurrect from it — bump this or track per-peer sync state.
 pub const TOMBSTONE_GRACE_MS: i64 = 7 * 86_400_000;
 
+/// Constraints for a history query. Empty strings and `favorites_only == false`
+/// mean "no constraint". Callers apply this before `LIMIT`, so choosing
+/// "image" cannot hide an older image behind a page of newer text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryScope {
+    pub kind: String,
+    pub secret_kind: String,
+    pub favorites_only: bool,
+}
+
+impl HistoryScope {
+    /// Maps the overlay's filter chip. Unknown values search everything.
+    pub fn from_filter(filter: &str) -> Self {
+        match filter {
+            "text" | "url" | "image" | "files" => Self {
+                kind: filter.to_string(),
+                ..Self::default()
+            },
+            "key" | "password" => Self {
+                secret_kind: filter.to_string(),
+                ..Self::default()
+            },
+            "favorite" => Self {
+                favorites_only: true,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
 /// A history row as sent to the frontend. Blobs (image bytes) are fetched
 /// separately via [`Store::image_png`] so the list stays light.
 #[derive(Debug, Clone, Serialize)]
@@ -200,9 +231,21 @@ impl Store {
     /// [`list`] when `query` has no searchable tokens. Favorites float, then
     /// most-recent-first — same ordering as [`list`].
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Record>> {
+        self.search_scoped(query, limit, &HistoryScope::default())
+    }
+
+    /// [`search`] with a kind, secret, or favorite constraint applied before
+    /// the row limit.
+    pub fn search_scoped(
+        &self,
+        query: &str,
+        limit: u32,
+        scope: &HistoryScope,
+    ) -> Result<Vec<Record>> {
         let Some(match_query) = fts_query(query) else {
-            return self.list(limit);
+            return self.list_scoped(limit, scope);
         };
+        let fav: i32 = if scope.favorites_only { 1 } else { 0 };
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
@@ -212,16 +255,27 @@ impl Store {
              JOIN clipboard_items i ON i.id = f.item_id \
              JOIN clipboard_content c ON c.item_id = i.id \
              WHERE f.body MATCH ?1 AND i.is_deleted = 0 \
-             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?2",
+               AND (?2 = '' OR i.kind = ?2) \
+               AND (?3 = '' OR i.secret_kind = ?3) \
+               AND (?4 = 0 OR i.is_favorite = 1) \
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?5",
         )?;
         let rows = stmt
-            .query_map(params![match_query, limit], row_to_record)?
+            .query_map(
+                params![match_query, scope.kind, scope.secret_kind, fav, limit],
+                row_to_record,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     /// Most-recent-first history, favorites floated to the top.
     pub fn list(&self, limit: u32) -> Result<Vec<Record>> {
+        self.list_scoped(limit, &HistoryScope::default())
+    }
+
+    fn list_scoped(&self, limit: u32, scope: &HistoryScope) -> Result<Vec<Record>> {
+        let fav: i32 = if scope.favorites_only { 1 } else { 0 };
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
@@ -229,10 +283,16 @@ impl Store {
                     i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.is_deleted = 0 \
-             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?1",
+               AND (?1 = '' OR i.kind = ?1) \
+               AND (?2 = '' OR i.secret_kind = ?2) \
+               AND (?3 = 0 OR i.is_favorite = 1) \
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?4",
         )?;
         let rows = stmt
-            .query_map(params![limit], row_to_record)?
+            .query_map(
+                params![scope.kind, scope.secret_kind, fav, limit],
+                row_to_record,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -1153,6 +1213,58 @@ mod tests {
         assert!(s.search("goodbye", 100).unwrap().is_empty());
         // Blank / punctuation-only query falls back to the full list.
         assert_eq!(s.search("   ", 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scope_filters_before_the_row_limit() {
+        let s = mem();
+        let image = s
+            .insert(&ClipItem::from_png(vec![1, 2, 3], 12, 8), None, false, "")
+            .unwrap();
+        let key = s
+            .insert(&ClipItem::from_text("alpha note").unwrap(), None, true, "key")
+            .unwrap();
+        let newer = s
+            .insert(&ClipItem::from_text("alpha newer").unwrap(), None, false, "")
+            .unwrap();
+        // Same-millisecond inserts tie on updated_at. Pin the order so the
+        // unfiltered page is the newest text, not whichever row SQLite returns.
+        {
+            let conn = s.conn.lock().unwrap();
+            for (id, at) in [(&image.id, 1_000_i64), (&key.id, 2_000), (&newer.id, 3_000)] {
+                conn.execute(
+                    "UPDATE clipboard_items SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![at, id],
+                )
+                .unwrap();
+            }
+        }
+
+        assert_eq!(s.list(1).unwrap()[0].preview_text, "alpha newer");
+
+        let images = s
+            .search_scoped("", 1, &HistoryScope::from_filter("image"))
+            .unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].kind, "image");
+
+        let keys = s
+            .search_scoped("alpha", 1, &HistoryScope::from_filter("key"))
+            .unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].secret_kind, "key");
+
+        assert!(s.toggle_favorite(&key.id).unwrap());
+        let favs = s
+            .search_scoped("", 10, &HistoryScope::from_filter("favorite"))
+            .unwrap();
+        assert_eq!(favs.len(), 1);
+        assert_eq!(favs[0].id, key.id);
+
+        assert!(s
+            .search_scoped("alpha", 10, &HistoryScope::from_filter("image"))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

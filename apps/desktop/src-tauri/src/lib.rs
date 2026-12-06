@@ -9,7 +9,7 @@ use std::sync::Arc;
 use base64::Engine;
 use config::{Config, Settings};
 use movo_clipboard::{ClipItem, Sensitivity, Watcher};
-use movo_store::{Record, Store};
+use movo_store::{HistoryScope, Record, Store};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -100,10 +100,12 @@ fn list_items(limit: Option<u32>, store: State<Arc<Store>>) -> Result<Vec<Record
 fn search_items(
     query: String,
     limit: Option<u32>,
+    filter: Option<String>,
     store: State<Arc<Store>>,
 ) -> Result<Vec<Record>, String> {
+    let scope = HistoryScope::from_filter(filter.as_deref().unwrap_or(""));
     store
-        .search(&query, limit.unwrap_or(200))
+        .search_scoped(&query, limit.unwrap_or(200), &scope)
         .map_err(|e| e.to_string())
 }
 

@@ -277,7 +277,7 @@ test("a short PIN is rejected and a valid PIN gates the history", async ({ page 
   const gate = page.getByLabel("输入 PIN");
   await gate.fill("0000");
   await gate.press("Enter");
-  await expect(page.getByText("PIN 错误")).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("PIN 错误");
   await expect(page.getByRole("option")).toHaveCount(0);
   await gate.fill("1234");
   await gate.press("Enter");
@@ -293,6 +293,10 @@ test("empty history, no matches, a filter, and a search failure are different st
   await search.fill("没有这段");
   await expect(page.getByRole("status")).toContainText("没有匹配");
   await expect(page.getByText("还没有复制过内容")).toHaveCount(0);
+  await expect(page.getByText("选择一项预览")).toHaveCount(0);
+  await search.press("Enter");
+  await expect.poll(() => pastes(page)).toEqual([]);
+  await expect(page.getByRole("status")).toContainText("没有匹配");
 
   await page.getByRole("button", { name: "图片" }).click();
   await search.fill("");
@@ -342,10 +346,12 @@ test("Escape clears a search before it closes the window", async ({ page }) => {
   const search = page.getByRole("combobox", { name: "搜索剪贴板历史…" });
   await search.fill("没有这段");
   await expect(page.getByRole("status")).toContainText("没有匹配");
+  await expect(page.getByRole("contentinfo")).toContainText("清除");
   await search.press("Escape");
   await expect(search).toHaveValue("");
   await expect(page.getByRole("option", { name: /deploy checklist/ })).toBeVisible();
   await expect.poll(() => page.evaluate(() => window.__movoE2E.hides)).toBe(0);
+  await expect(page.getByRole("contentinfo")).toContainText("关闭");
   await search.press("Escape");
   await expect.poll(() => page.evaluate(() => window.__movoE2E.hides)).toBe(1);
 });
@@ -396,6 +402,117 @@ test("filters stay on one row and every filter remains reachable", async ({ page
   await expect(page.getByRole("status")).toContainText("这个筛选下没有内容");
 });
 
+async function replaceItems(page: Page, items: SeedItem[]) {
+  await page.evaluate((next) => {
+    const db = JSON.parse(localStorage.getItem("movo-e2e-db") || "{}");
+    db.items = next;
+    localStorage.setItem("movo-e2e-db", JSON.stringify(db));
+  }, items);
+  await page.reload();
+  await expect(page.getByRole("combobox", { name: "搜索剪贴板历史…" })).toBeVisible();
+}
+
+test("a filter reaches clips older than the recent page, and Enter pastes that clip", async ({ page }) => {
+  const now = Date.now();
+  const rows: SeedItem[] = [
+    item({
+      id: "img-old",
+      kind: "image",
+      preview_text: "whiteboard.png",
+      plain_text: null,
+      has_image: true,
+      created_at: now - 500_000_000,
+      updated_at: now - 500_000_000,
+    }),
+    item({
+      id: "key-old",
+      preview_text: "sk-live-old",
+      is_sensitive: true,
+      secret_kind: "key",
+      created_at: now - 400_000_000,
+      updated_at: now - 400_000_000,
+    }),
+  ];
+  for (let i = 0; i < 205; i++) {
+    rows.push(
+      item({
+        id: `n${i}`,
+        preview_text: `note ${i}`,
+        created_at: now - i * 1000,
+        updated_at: now - i * 1000,
+      }),
+    );
+  }
+  // The page cap is 200. A URL that long is rejected by the dev server, so the
+  // rows are written into the same localStorage store the overlay reloads.
+  await openHistory(page, [item({ id: "seed", preview_text: "seed" })]);
+  await replaceItems(page, rows);
+  await expect(page.getByRole("option", { name: /note 0/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /whiteboard\.png/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "图片" }).click();
+  const image = page.getByRole("option", { name: /whiteboard\.png/ });
+  await expect(image).toBeVisible();
+  await expect(image).toContainText("whiteboard.png");
+  await expect(page.getByRole("option", { name: /note 0/ })).toHaveCount(0);
+  await page.getByRole("combobox", { name: "搜索剪贴板历史…" }).press("Enter");
+  await expect.poll(() => pastes(page)).toEqual(["img-old"]);
+  await page.reload();
+  await page.getByRole("button", { name: "图片" }).click();
+  await expect(page.getByRole("option", { name: /whiteboard\.png/ })).toBeVisible();
+
+  await page.getByRole("button", { name: "密钥" }).click();
+  await expect(page.getByRole("option", { name: /sk-live-old/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /whiteboard\.png/ })).toHaveCount(0);
+});
+
+test("deleting the selection follows that clip when a newer one arrives", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByRole("option", { name: /favorite link/ }).click();
+  await page.getByRole("button", { name: "删除" }).click();
+  await expect(page.getByRole("option", { name: /favorite link/ })).toHaveCount(0);
+  await expect(page.getByRole("option", { selected: true })).toContainText("明天开会讨论预算");
+  await page.evaluate(() => {
+    window.__movoE2E.capture({ id: "fresh", preview_text: "just copied" });
+  });
+  await expect(page.getByRole("option", { name: /just copied/ })).toBeVisible();
+  await expect(page.getByRole("option", { selected: true })).toContainText("明天开会讨论预算");
+  await page.getByRole("combobox", { name: "搜索剪贴板历史…" }).press("Enter");
+  await expect.poll(() => pastes(page)).toEqual(["zh"]);
+  await page.reload();
+  await expect(page.getByRole("option", { name: /just copied/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /favorite link/ })).toHaveCount(0);
+});
+
+test("summoning the overlay leaves settings and applies an unsaved limit", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", { name: "历史" }).click();
+  await page.getByRole("spinbutton", { name: "最大条数" }).fill("1");
+  await page.evaluate(() => window.__movoE2E.showOverlay());
+  await expect(page.getByRole("button", { name: "历史" })).toHaveCount(0);
+  await expect(page.getByRole("option", { name: /deploy checklist/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /favorite link/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /明天开会讨论预算/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /old note/ })).toHaveCount(0);
+  await page.getByRole("combobox", { name: "搜索剪贴板历史…" }).press("Enter");
+  await expect.poll(() => pastes(page)).toEqual(["pin"]);
+  await page.reload();
+  await expect(page.getByRole("option", { name: /old note/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", { name: "历史" }).click();
+  await expect(page.getByRole("spinbutton", { name: "最大条数" })).toHaveValue("1");
+});
+
+test("paste sits beside the selected clip on a wide window", async ({ page }) => {
+  await openHistory(page, history());
+  const row = page.getByRole("option", { selected: true });
+  const paste = page.getByRole("button", { name: "粘贴" });
+  const rowBox = await row.boundingBox();
+  const pasteBox = await paste.boundingBox();
+  expect(rowBox && pasteBox).toBeTruthy();
+  expect(Math.abs(pasteBox!.y - rowBox!.y)).toBeLessThan(160);
+});
+
 test("narrow window keeps paste reachable and reduced motion removes transitions", async ({ page }) => {
   await openHistory(page, history());
   await page.setViewportSize({ width: 520, height: 700 });
@@ -408,21 +525,3 @@ test("narrow window keeps paste reachable and reduced motion removes transitions
   const duration = await page.locator(".chip").first().evaluate((el) => getComputedStyle(el).transitionDuration);
   expect(duration).toBe("0s");
 });
-
-declare global {
-  interface Window {
-    __movoE2E: {
-      pastes: string[];
-      failNextPaste: boolean;
-      pasteReturnsFalse: boolean;
-      failSearch: boolean;
-      pasteDelayMs: number;
-      searchDelayMs: number;
-      failNextHotkey: boolean;
-      copies: string[];
-      hides: number;
-      hideOverlay: () => void;
-      showOverlay: () => void;
-    };
-  }
-}

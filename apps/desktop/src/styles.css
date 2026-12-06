@@ -193,6 +193,11 @@ button.home-btn {
   border-right: 1px solid var(--border-2);
   min-height: 0;
 }
+.left.solo {
+  width: 100%;
+  min-width: 0;
+  border-right: none;
+}
 .right {
   flex: 1;
   min-width: 0;
@@ -479,6 +484,13 @@ button.home-btn {
 .preview-img {
   display: flex;
   align-items: center;
+  gap: 8px;
+}
+.preview-caption {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .row-thumb {
   max-height: 28px;
@@ -869,8 +881,6 @@ button.home-btn {
   flex-wrap: wrap;
   gap: 8px;
   flex: none;
-  padding-top: 4px;
-  border-top: 1px solid var(--border);
 }
 .chip {
   flex: none;

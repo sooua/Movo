@@ -107,6 +107,15 @@ function formatBytes(n: number): string {
   return `${v.toFixed(1)} ${units[i]}`;
 }
 
+// Same mapping as HistoryScope::from_filter. The server applies it before the
+// row limit; this only hides rows left over from the previous result page.
+function matchesFilter(it: Item, filter: Filter): boolean {
+  if (filter === "favorite") return it.is_favorite;
+  if (filter === "key" || filter === "password") return it.secret_kind === filter;
+  if (filter === "all") return true;
+  return it.kind === filter;
+}
+
 function loadTheme(): Theme {
   const v = localStorage.getItem("movo-theme");
   if (v === "light" || v === "dark") return v;
@@ -150,6 +159,7 @@ export function App() {
   const [items, setItems] = useState<Item[]>([]);
   const [query, setQuery] = useState("");
   const [resultQuery, setResultQuery] = useState("");
+  const [resultFilter, setResultFilter] = useState<Filter>("all");
   const [phase, setPhase] = useState<Phase>("loading");
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState(0);
@@ -174,6 +184,7 @@ export function App() {
   // the query or filter changes, so Enter pastes the new first match.
   const selectedIdRef = useRef<string | null>(null);
   const queryRef = useRef(query);
+  const filterRef = useRef(filter);
   const pasting = useRef(false);
   // Set when the overlay is dismissed or the query changes, so a search that
   // finishes afterwards cannot paste into the app that just took focus.
@@ -203,15 +214,18 @@ export function App() {
 
   useEffect(() => {
     const queryChanged = queryRef.current !== query;
+    const filterChanged = filterRef.current !== filter;
     queryRef.current = query;
-    if (queryChanged) disarmPaste();
+    filterRef.current = filter;
+    if (queryChanged || filterChanged) disarmPaste();
     let alive = true;
     const timer = window.setTimeout(async () => {
       try {
-        const rows = await invoke<Item[]>("search_items", { query, limit: 200 });
+        const rows = await invoke<Item[]>("search_items", { query, limit: 200, filter });
         if (!alive) return;
         setItems(rows);
         setResultQuery(query);
+        setResultFilter(filter);
         setPhase("ready");
         if (queryChanged) {
           // A new query means "find this", not "keep the row I hovered".
@@ -228,7 +242,7 @@ export function App() {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [query, tick]);
+  }, [query, filter, tick]);
 
   const refreshDevices = () =>
     invoke<DeviceRow[]>("list_devices").then((d) => setDeviceCount(d.length)).catch(() => {});
@@ -251,22 +265,27 @@ export function App() {
         setTick((n) => n + 1);
         // Re-lock on every summon when a PIN is configured.
         invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
-        searchRef.current?.focus();
+        // The hotkey exists to paste. Flush a half-edited limit, then leave
+        // settings so Enter is not swallowed by that screen.
+        void (async () => {
+          try {
+            await flushSettings.current?.();
+          } catch {
+            return;
+          }
+          setShowSettings(false);
+          searchRef.current?.focus();
+        })();
       }),
       listen("overlay-hidden", () => disarmPaste()),
     ];
     return () => uns.forEach((u) => u.then((f) => f()));
   }, []);
 
-  const visible = useMemo(() => {
-    return items.filter((it) => {
-      if (filter === "favorite") return it.is_favorite;
-      if (filter === "key") return it.secret_kind === "key";
-      if (filter === "password") return it.secret_kind === "password";
-      if (filter !== "all") return it.kind === filter;
-      return true;
-    });
-  }, [items, filter]);
+  const visible = useMemo(
+    () => items.filter((it) => matchesFilter(it, filter)),
+    [items, filter],
+  );
 
   useEffect(() => {
     if (selected >= visible.length) setSelected(Math.max(0, visible.length - 1));
@@ -274,12 +293,20 @@ export function App() {
 
   // After a list refetch (e.g. a new clip captured while browsing), keep the
   // user's chosen item selected by id instead of letting the index slide.
+  // When that item leaves the list, remember the row that took its place so
+  // the next capture cannot move the highlight onto a different clip.
   useEffect(() => {
     const id = selectedIdRef.current;
     if (id == null) return;
     const idx = visible.findIndex((v) => v.id === id);
-    if (idx >= 0) setSelected(idx);
-  }, [visible]);
+    if (idx >= 0) {
+      if (idx !== selected) setSelected(idx);
+      return;
+    }
+    const next = visible.length === 0 ? 0 : Math.min(selected, visible.length - 1);
+    selectedIdRef.current = visible[next]?.id ?? null;
+    if (visible.length > 0 && next !== selected) setSelected(next);
+  }, [visible, selected]);
 
   // Move selection and remember which item it is (survives reorders).
   function pick(i: number) {
@@ -296,7 +323,7 @@ export function App() {
     showNotice({ text: msg });
   }
 
-  const resultsReady = phase === "ready" && query === resultQuery;
+  const resultsReady = phase === "ready" && query === resultQuery && filter === resultFilter;
 
   function disarmPaste() {
     suppressArmedPaste.current = true;
@@ -314,7 +341,6 @@ export function App() {
       const shown = await invoke<boolean>("overlay_visible");
       if (suppressArmedPaste.current || !shown) return;
       if (it) void activate(it);
-      else flash(tr("empty_search"));
     })();
     // activate/flash close over the render that observed fresh results.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -588,7 +614,7 @@ export function App() {
         />
       ) : (
         <div className="body">
-          <div className="left">
+          <div className={phase !== "error" && visible[selected] ? "left" : "left solo"}>
             <div className="search-row">
               <input
                 ref={searchRef}
@@ -632,6 +658,7 @@ export function App() {
                     className={filter === f ? "chip active" : "chip"}
                     aria-pressed={filter === f}
                     onClick={(e) => {
+                      disarmPaste();
                       setFilter(f);
                       selectedIdRef.current = null;
                       setSelected(0);
@@ -708,13 +735,28 @@ export function App() {
               )}
               {phase === "ready" && visible.length === 0 && (
                 <li className="empty" role="status">
-                  {query.trim() ? tr("empty_search") : filter !== "all" ? tr("empty_filter") : tr("empty")}
+                  {resultsReady
+                    ? query.trim()
+                      ? tr("empty_search")
+                      : filter !== "all"
+                        ? tr("empty_filter")
+                        : tr("empty")
+                    : tr("loading")}
                 </li>
               )}
               {phase !== "error" &&
                 visible.map((it, i) => {
+                  const kindKey: Key =
+                    it.kind === "url"
+                      ? "kind_url"
+                      : it.kind === "image"
+                        ? "kind_image"
+                        : it.kind === "files"
+                          ? "kind_files"
+                          : "kind_text";
                   const label = [
                     it.preview_text,
+                    tr(kindKey),
                     it.is_pinned ? tr("pin") : "",
                     it.is_favorite ? tr("favorite") : "",
                     it.is_sensitive ? tr("sensitive") : "",
@@ -737,7 +779,10 @@ export function App() {
                         {it.is_sensitive ? <Lock size={15} className="kicon" /> : <KindIcon kind={it.kind} />}
                       </span>
                       {it.has_image ? (
-                        <RowThumb id={it.id} tr={tr} />
+                        <span className="preview preview-img">
+                          <RowThumb id={it.id} />
+                          <span className="preview-caption">{it.preview_text || tr(kindKey)}</span>
+                        </span>
                       ) : (
                         <span className="preview">{it.preview_text}</span>
                       )}
@@ -748,20 +793,22 @@ export function App() {
                 })}
             </ul>
           </div>
-          <div className="right">
-            <Detail
-              item={phase === "error" ? undefined : visible[selected]}
-              now={now}
-              pasteBusy={pasteBusy}
-              copyShortcut={os === "macos" ? "⌘C" : "Ctrl+C"}
-              tr={tr}
-              onPaste={activate}
-              onCopy={copyOnly}
-              onStar={star}
-              onPin={pin}
-              onDelete={del}
-            />
-          </div>
+          {phase !== "error" && visible[selected] && (
+            <div className="right">
+              <Detail
+                item={visible[selected]}
+                now={now}
+                pasteBusy={pasteBusy}
+                copyShortcut={os === "macos" ? "⌘C" : "Ctrl+C"}
+                tr={tr}
+                onPaste={activate}
+                onCopy={copyOnly}
+                onStar={star}
+                onPin={pin}
+                onDelete={del}
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -795,7 +842,7 @@ export function App() {
           <span><kbd>↑↓</kbd> {tr("hint_move")}</span>
           <span><kbd>↵</kbd> {tr("hint_paste")}</span>
           <span><kbd>{os === "macos" ? "⌘" : "Ctrl"} 1-9</kbd> {tr("hint_quick")}</span>
-          <span><kbd>Esc</kbd> {tr("hint_close")}</span>
+          <span><kbd>Esc</kbd> {query ? tr("hint_clear") : tr("hint_close")}</span>
         </footer>
       )}
     </div>
@@ -826,7 +873,7 @@ function Detail({
   onPin: (id: string) => void;
   onDelete: (id: string) => void;
 }) {
-  if (!item) return <div className="detail-empty">{tr("empty_detail")}</div>;
+  if (!item) return null;
   const kindKey: Key =
     item.kind === "url"
       ? "kind_url"
@@ -849,21 +896,6 @@ function Detail({
           <span className="meta-sensitive">
             · <Lock size={12} /> {tr("sensitive")}
           </span>
-        )}
-      </div>
-      <div className="detail-body">
-        {item.has_image ? (
-          <ImagePreview id={item.id} alt={item.preview_text || tr("kind_image")} />
-        ) : item.kind === "files" ? (
-          <ul className="file-list">
-            {(item.plain_text ?? "").split("\n").map((path, i) => (
-              <li key={i}>
-                <Files size={13} /> {path}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          item.plain_text || item.preview_text
         )}
       </div>
       <div className="detail-actions">
@@ -898,6 +930,21 @@ function Detail({
         <button type="button" className="chip" onClick={() => onDelete(item.id)}>
           <Trash2 size={15} /> {tr("delete")}
         </button>
+      </div>
+      <div className="detail-body">
+        {item.has_image ? (
+          <ImagePreview id={item.id} alt={item.preview_text || tr("kind_image")} />
+        ) : item.kind === "files" ? (
+          <ul className="file-list">
+            {(item.plain_text ?? "").split("\n").map((path, i) => (
+              <li key={i}>
+                <Files size={13} /> {path}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          item.plain_text || item.preview_text
+        )}
       </div>
     </div>
   );
@@ -938,7 +985,11 @@ function PinGate({ tr, onUnlock }: { tr: (k: Key) => string; onUnlock: () => voi
           if (e.key === "Enter") submit();
         }}
       />
-      {err && <div className="pin-err">{tr("pin_wrong")}</div>}
+      {err && (
+        <div className="pin-err" role="alert">
+          {tr("pin_wrong")}
+        </div>
+      )}
       <button type="button" className="chip active" onClick={submit}>
         {tr("unlock")}
       </button>
@@ -1571,7 +1622,7 @@ function Settings({
                   {apps.map((a) => (
                     <li key={a} className="row">
                       <span className="preview">{a}</span>
-                      <button type="button" className="act" aria-label={tr("remove")} title={tr("remove")} onClick={() => void removeApp(a)}>
+                      <button type="button" className="act" aria-label={`${tr("remove")} ${a}`} title={`${tr("remove")} ${a}`} onClick={() => void removeApp(a)}>
                         <X size={14} />
                       </button>
                     </li>
@@ -1690,7 +1741,7 @@ function Devices({ tr, lang, flash }: { tr: (k: Key) => string; lang: Lang; flas
         {devices.map((d) => (
           <li key={d.recipient} className="row">
             <span className="preview" title={d.recipient}>{d.name}</span>
-            <button type="button" className="act" aria-label={tr("revoke")} title={tr("revoke")} onClick={() => revoke(d.recipient)}><X size={14} /></button>
+            <button type="button" className="act" aria-label={`${tr("revoke")} ${d.name}`} title={`${tr("revoke")} ${d.name}`} onClick={() => revoke(d.recipient)}><X size={14} /></button>
           </li>
         ))}
       </ul>
@@ -1751,7 +1802,7 @@ function ImagePreview({ id, alt }: { id: string; alt: string }) {
 // Small inline thumbnail for image rows in the list (#3). ponytail: loads the
 // full PNG data-URL per image row (no separate thumb size) — fine at personal
 // scale; add a downscaled thumb column if histories with many images lag.
-function RowThumb({ id, tr }: { id: string; tr: (k: Key) => string }) {
+function RowThumb({ id }: { id: string }) {
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -1763,10 +1814,6 @@ function RowThumb({ id, tr }: { id: string; tr: (k: Key) => string }) {
       alive = false;
     };
   }, [id]);
-  const label = tr("kind_image");
-  return (
-    <span className="preview preview-img">
-      {src ? <img className="row-thumb" src={src} alt={label} /> : label}
-    </span>
-  );
+  if (!src) return null;
+  return <img className="row-thumb" src={src} alt="" />;
 }

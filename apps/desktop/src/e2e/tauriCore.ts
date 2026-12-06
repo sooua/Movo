@@ -88,6 +88,26 @@ const e2e = {
   pasteDelayMs: 0,
   searchDelayMs: 0,
   failNextHotkey: false,
+  capture(partial: Partial<Item> & Pick<Item, "id" | "preview_text">) {
+    const now = Date.now();
+    db.items.push({
+      content_hash: `h-${partial.id}`,
+      kind: "text",
+      plain_text: partial.preview_text,
+      has_image: false,
+      has_html: false,
+      source_app: "Code.exe",
+      is_favorite: false,
+      is_pinned: false,
+      is_sensitive: false,
+      secret_kind: "",
+      created_at: now,
+      updated_at: now,
+      ...partial,
+    });
+    save();
+    emit("clip-added");
+  },
   hideOverlay() {
     overlayHidden = true;
     e2e.hides += 1;
@@ -123,9 +143,16 @@ function byRecency(a: Item, b: Item): number {
   return b.updated_at - a.updated_at;
 }
 
-function search(query: string, limit: number): Item[] {
+function matches(it: Item, filter: string): boolean {
+  if (filter === "favorite") return it.is_favorite;
+  if (filter === "key" || filter === "password") return it.secret_kind === filter;
+  if (!filter || filter === "all") return true;
+  return it.kind === filter;
+}
+
+function search(query: string, limit: number, filter = "all"): Item[] {
   const q = query.trim().toLowerCase();
-  let rows = activeItems();
+  let rows = activeItems().filter((it) => matches(it, filter));
   if (q) {
     rows = rows.filter((it) => {
       const hay = `${it.preview_text}\n${it.plain_text ?? ""}`.toLowerCase();
@@ -183,15 +210,16 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
     case "search_items": {
       const query = String(args.query ?? "");
       const limit = Number(args.limit ?? 200);
+      const filter = String(args.filter ?? "all");
       const delay = e2e.searchDelayMs;
       return (async () => {
         if (delay) await new Promise((r) => setTimeout(r, delay));
         if (e2e.failSearch) throw new Error("search unavailable");
-        return search(query, limit);
+        return search(query, limit, filter);
       })();
     }
     case "list_items":
-      return search("", Number(args.limit ?? 200));
+      return search("", Number(args.limit ?? 200), String(args.filter ?? "all"));
     case "paste_item": {
       const id = String(args.id);
       return (async () => {
