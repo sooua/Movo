@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "movo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "movo-clipboard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clipboard-rs",
@@ -3420,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "movo-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "age",
  "anyhow",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "movo-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "movo-clipboard",
@@ -3445,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "movo-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -125,7 +125,19 @@ fn paste_item(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Re
 fn hide_overlay(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
+        // The webview stays mounted. Tell it to drop a paste that was waiting
+        // on search, so the keystroke cannot land in the app that just focused.
+        let _ = win.emit("overlay-hidden", ());
     }
+}
+
+/// Whether the overlay is currently shown. A paste armed while search was in
+/// flight checks this and does nothing if the user already dismissed the window.
+#[tauri::command]
+fn overlay_visible(app: tauri::AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|win| win.is_visible().ok())
+        .unwrap_or(false)
 }
 
 /// Minimize the window (custom titlebar button, since the frame is frameless).
@@ -185,9 +197,9 @@ fn add_snippet(
     let rec = store
         .insert(&item, Some("snippet"), false, "")
         .map_err(|e| e.to_string())?;
-    // Force-pin (idempotent: toggle only if the deduped row isn't already pinned).
+    // Absolute pin: a second submit must not toggle the snippet back off.
     if !rec.is_pinned {
-        store.toggle_pin(&rec.id).map_err(|e| e.to_string())?;
+        store.set_pinned(&rec.id, true).map_err(|e| e.to_string())?;
     }
     trigger.0.notify_one();
     Ok(())
@@ -207,10 +219,20 @@ fn set_pin(pin: String, store: State<Arc<Store>>) -> Result<(), String> {
     let pin = pin.trim();
     let value = if pin.is_empty() {
         String::new() // clear: empty verifier reads back as "not set"
+    } else if !pin_ok(pin) {
+        // The field says "4 or more digits". Enforce it here so a crafted
+        // invoke cannot store a one-character PIN the UI would still accept.
+        return Err("pin must be 4 or more digits".into());
     } else {
         movo_crypto::hash_pin(pin).map_err(|e| e.to_string())?
     };
     store.meta_set("pin_hash", &value).map_err(|e| e.to_string())
+}
+
+/// A PIN gates the overlay, so it has to be long enough to type deliberately.
+fn pin_ok(pin: &str) -> bool {
+    let n = pin.chars().count();
+    (4..=64).contains(&n) && pin.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Check a PIN against the stored verifier. Returns true when it matches, or
@@ -239,18 +261,39 @@ fn get_config(settings: State<Arc<Settings>>) -> Config {
     settings.get()
 }
 
-/// Persist user settings. A changed hotkey takes effect on next launch (the
-/// overlay is summonable via the current hotkey until then).
+/// Persist user settings and enforce retention immediately. Returns how many
+/// history rows the new limits removed, so the UI can say so. A hotkey stored
+/// here is already registered live by [`set_hotkey`]; this write keeps the file
+/// in sync with the other fields.
 #[tauri::command]
-fn set_config(config: Config, settings: State<Arc<Settings>>) -> Result<(), String> {
-    settings.set(config).map_err(|e| e.to_string())
+fn set_config(
+    config: Config,
+    settings: State<Arc<Settings>>,
+    store: State<Arc<Store>>,
+) -> Result<usize, String> {
+    let max_items = config.max_items;
+    let retention_days = config.retention_days;
+    settings.set(config).map_err(|e| e.to_string())?;
+    store
+        .prune(max_items, retention_days)
+        .map_err(|e| e.to_string())
 }
 
-/// Wipe history now. `keep_favorites` spares favorited items. Returns the count
-/// removed so the UI can confirm.
+/// Wipe history now. `keep_favorites` spares favorited items and pinned
+/// snippets. Returns the count removed so the UI can confirm.
 #[tauri::command]
 fn clear_history(keep_favorites: bool, store: State<Arc<Store>>) -> Result<usize, String> {
     store.clear(keep_favorites).map_err(|e| e.to_string())
+}
+
+/// Undo a soft-delete from the overlay. Returns whether a row was restored.
+#[tauri::command]
+fn restore_item(id: String, store: State<Arc<Store>>, trigger: State<SyncTrigger>) -> Result<bool, String> {
+    let restored = store.restore(&id).map_err(|e| e.to_string())?;
+    if restored {
+        trigger.0.notify_one();
+    }
+    Ok(restored)
 }
 
 /// Clear items older than `days` (favorites and pinned snippets are kept).
@@ -358,6 +401,7 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
 fn toggle_overlay(win: &WebviewWindow) {
     if matches!(win.is_visible(), Ok(true)) {
         let _ = win.hide();
+        let _ = win.emit("overlay-hidden", ());
     } else {
         let _ = win.show();
         let _ = win.set_focus();
@@ -735,6 +779,7 @@ pub fn run() {
             list_items,
             search_items,
             delete_item,
+            restore_item,
             toggle_favorite,
             toggle_pin,
             add_snippet,
@@ -749,6 +794,7 @@ pub fn run() {
             copy_item,
             paste_item,
             hide_overlay,
+            overlay_visible,
             minimize_window,
             image_data,
             get_config,

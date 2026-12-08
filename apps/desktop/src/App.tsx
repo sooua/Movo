@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { Lang, loadLang, saveLang, t, Key } from "./i18n";
+import { Lang, loadLang, saveLang, t, tf, Key } from "./i18n";
 import {
   Settings as SettingsIcon,
   Sun,
@@ -44,6 +44,8 @@ interface Item {
 
 type Filter = "all" | "text" | "url" | "image" | "files" | "favorite" | "key" | "password";
 type Theme = "light" | "dark";
+type Phase = "loading" | "ready" | "error";
+type Notice = { text: string; actionLabel?: string; onAction?: () => void };
 
 interface Config {
   hotkey: string | null;
@@ -85,8 +87,8 @@ function MovoMark({ size = 24 }: { size?: number }) {
   );
 }
 
-function relTime(ms: number): string {
-  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+function relTime(ms: number, now: number): string {
+  const s = Math.max(0, Math.floor((now - ms) / 1000));
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m`;
   if (s < 86400) return `${Math.floor(s / 3600)}h`;
@@ -147,10 +149,15 @@ function prettyAccel(accel: string, os: string): string {
 export function App() {
   const [items, setItems] = useState<Item[]>([]);
   const [query, setQuery] = useState("");
+  const [resultQuery, setResultQuery] = useState("");
+  const [phase, setPhase] = useState<Phase>("loading");
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState(0);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [tick, setTick] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
+  const [armPaste, setArmPaste] = useState(false);
+  const [pasteBusy, setPasteBusy] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [lang, setLang] = useState<Lang>(loadLang());
   const [theme, setTheme] = useState<Theme>(loadTheme());
@@ -161,12 +168,28 @@ export function App() {
   const [needsAx, setNeedsAx] = useState(false);
   const [os, setOs] = useState("windows");
   const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   // Last item the user explicitly selected, by id — lets selection survive a
-  // background re-capture reordering the list (#8) instead of jumping.
+  // background re-capture reordering the list instead of jumping. Cleared when
+  // the query or filter changes, so Enter pastes the new first match.
   const selectedIdRef = useRef<string | null>(null);
+  const queryRef = useRef(query);
+  const pasting = useRef(false);
+  // Set when the overlay is dismissed or the query changes, so a search that
+  // finishes afterwards cannot paste into the app that just took focus.
+  const suppressArmedPaste = useRef(false);
+  const noticeTimer = useRef<number | null>(null);
+  const flushSettings = useRef<(() => Promise<void>) | null>(null);
   const tr = (k: Key) => t(lang, k);
 
   useEffect(() => applyTheme(theme), [theme]);
+  useEffect(() => {
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+  }, [lang]);
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   // Relabel the tray menu in the current language (the Rust-built tray starts
   // in English until the UI pushes the locale here).
@@ -179,14 +202,31 @@ export function App() {
   }, [lang]);
 
   useEffect(() => {
+    const queryChanged = queryRef.current !== query;
+    queryRef.current = query;
+    if (queryChanged) disarmPaste();
     let alive = true;
-    const timer = setTimeout(async () => {
-      const rows = await invoke<Item[]>("search_items", { query, limit: 200 });
-      if (alive) setItems(rows);
-    }, 100);
+    const timer = window.setTimeout(async () => {
+      try {
+        const rows = await invoke<Item[]>("search_items", { query, limit: 200 });
+        if (!alive) return;
+        setItems(rows);
+        setResultQuery(query);
+        setPhase("ready");
+        if (queryChanged) {
+          // A new query means "find this", not "keep the row I hovered".
+          selectedIdRef.current = null;
+          setSelected(0);
+        }
+      } catch {
+        if (!alive) return;
+        setPhase("error");
+        disarmPaste();
+      }
+    }, queryChanged ? 120 : 0);
     return () => {
       alive = false;
-      clearTimeout(timer);
+      window.clearTimeout(timer);
     };
   }, [query, tick]);
 
@@ -203,6 +243,7 @@ export function App() {
       listen("device-paired", refreshDevices),
       listen<boolean>("capture-paused", (e) => setPaused(e.payload)),
       listen("overlay-shown", () => {
+        disarmPaste();
         setQuery("");
         setFilter("all");
         setSelected(0);
@@ -212,6 +253,7 @@ export function App() {
         invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
         searchRef.current?.focus();
       }),
+      listen("overlay-hidden", () => disarmPaste()),
     ];
     return () => uns.forEach((u) => u.then((f) => f()));
   }, []);
@@ -245,43 +287,131 @@ export function App() {
     selectedIdRef.current = visible[i]?.id ?? null;
   }
 
+  function showNotice(next: Notice | null, ms = 2500) {
+    setNotice(next);
+    if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
+    if (next) noticeTimer.current = window.setTimeout(() => setNotice(null), ms);
+  }
   function flash(msg: string) {
-    setNotice(msg);
-    setTimeout(() => setNotice(null), 2000);
+    showNotice({ text: msg });
   }
 
+  const resultsReady = phase === "ready" && query === resultQuery;
+
+  function disarmPaste() {
+    suppressArmedPaste.current = true;
+    setArmPaste(false);
+  }
+
+  useEffect(() => {
+    if (!armPaste || !resultsReady || suppressArmedPaste.current) return;
+    setArmPaste(false);
+    const it = visible[0];
+    // Visibility is checked after the await so a hide that landed while search
+    // was in flight still wins. activate's own guard collapses a strict-mode
+    // double run into one paste.
+    void (async () => {
+      const shown = await invoke<boolean>("overlay_visible");
+      if (suppressArmedPaste.current || !shown) return;
+      if (it) void activate(it);
+      else flash(tr("empty_search"));
+    })();
+    // activate/flash close over the render that observed fresh results.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [armPaste, resultsReady, visible]);
+
+  useEffect(() => {
+    listRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [selected, visible]);
+
   async function activate(it: Item) {
+    if (pasting.current) return;
+    pasting.current = true;
+    setPasteBusy(true);
     try {
       const pasted = await invoke<boolean>("paste_item", { id: it.id });
       if (!pasted) {
-        flash("Copied — paste manually");
+        flash(tr("paste_manual"));
         // On macOS auto-paste needs Accessibility permission; guide the user.
         // The command returns true off macOS, so this never fires elsewhere.
         const trusted = await invoke<boolean>("accessibility_trusted");
         if (!trusted) setNeedsAx(true);
       }
-    } catch (e) {
-      flash(`Paste failed: ${e}`);
+    } catch {
+      flash(tr("paste_failed"));
+    } finally {
+      pasting.current = false;
+      setPasteBusy(false);
+    }
+  }
+  async function copyOnly(it: Item) {
+    try {
+      await invoke("copy_item", { id: it.id });
+      flash(tr("copied"));
+    } catch {
+      flash(tr("copy_failed"));
+    }
+  }
+  async function undoDelete(id: string) {
+    try {
+      const ok = await invoke<boolean>("restore_item", { id });
+      if (!ok) {
+        flash(tr("restore_failed"));
+        return;
+      }
+      showNotice(null);
+      setTick((n) => n + 1);
+    } catch {
+      flash(tr("restore_failed"));
     }
   }
   async function del(id: string) {
-    await invoke("delete_item", { id });
-    setTick((n) => n + 1);
+    try {
+      await invoke("delete_item", { id });
+      showNotice(
+        { text: tr("deleted"), actionLabel: tr("undo"), onAction: () => void undoDelete(id) },
+        6000,
+      );
+      setTick((n) => n + 1);
+    } catch {
+      flash(tr("delete_failed"));
+    }
   }
   async function star(id: string) {
-    await invoke("toggle_favorite", { id });
-    setTick((n) => n + 1);
+    try {
+      await invoke("toggle_favorite", { id });
+      setTick((n) => n + 1);
+    } catch {
+      flash(tr("action_failed"));
+    }
   }
   async function pin(id: string) {
-    await invoke("toggle_pin", { id });
-    setTick((n) => n + 1);
+    try {
+      await invoke("toggle_pin", { id });
+      setTick((n) => n + 1);
+    } catch {
+      flash(tr("action_failed"));
+    }
   }
   async function saveSnippet() {
     const text = (draft ?? "").trim();
     if (!text) return setDraft(null);
-    await invoke("add_snippet", { text });
-    setDraft(null);
-    setTick((n) => n + 1);
+    try {
+      await invoke("add_snippet", { text });
+      setDraft(null);
+      setTick((n) => n + 1);
+    } catch {
+      flash(tr("snippet_failed"));
+    }
+  }
+
+  async function leaveSettings() {
+    try {
+      await flushSettings.current?.();
+    } catch {
+      return;
+    }
+    setShowSettings(false);
   }
 
   function toggleTheme() {
@@ -295,26 +425,70 @@ export function App() {
   }
 
   function onKeyDown(e: React.KeyboardEvent) {
+    if (locked) return;
     if (showSettings) return;
+    const target = e.target;
+    const inSearch = target === searchRef.current;
+    // List shortcuts belong to the search box. Fields and buttons keep their
+    // own Enter / Backspace — otherwise a newline in a snippet, unlocking the
+    // PIN, or activating 粘贴 would also paste into the previous app.
+    if (
+      target instanceof HTMLElement &&
+      target.closest("textarea, select, button, input") &&
+      !inSearch
+    ) {
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      pick(Math.min(visible.length - 1, selected + 1));
+      pick(Math.min(Math.max(visible.length - 1, 0), selected + 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       pick(Math.max(0, selected - 1));
-    } else if (e.key === "Enter") {
+    } else if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "c") {
+      if (inSearch) {
+        const field = searchRef.current;
+        const start = field?.selectionStart ?? 0;
+        const end = field?.selectionEnd ?? 0;
+        if (field && end > start) return;
+      }
+      e.preventDefault();
       const it = visible[selected];
-      if (it) activate(it);
+      if (it) void copyOnly(it);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (!resultsReady) {
+        // After a failed search there is nothing to wait for. Arming here would
+        // paste the moment the user clicks 重试, which they did not ask for.
+        if (phase === "error") return;
+        suppressArmedPaste.current = false;
+        setArmPaste(true);
+        return;
+      }
+      const it = visible[selected];
+      if (it) void activate(it);
     } else if (e.key === "Escape") {
       e.preventDefault();
-      invoke("hide_overlay");
+      disarmPaste();
+      // A miss is the common case. Clear it and stay open; close only when
+      // there is nothing left to clear.
+      if ((searchRef.current?.value ?? "").length > 0) {
+        setQuery("");
+        return;
+      }
+      void invoke("hide_overlay");
     } else if ((e.metaKey || e.ctrlKey) && e.key >= "1" && e.key <= "9") {
       e.preventDefault();
+      if (!resultsReady) return;
       const it = visible[Number(e.key) - 1];
-      if (it) activate(it);
+      if (it) void activate(it);
     } else if ((e.key === "Delete" || e.key === "Backspace") && (e.metaKey || e.ctrlKey)) {
+      // Ctrl/Cmd+Backspace deletes a word in the search box. Only treat it as
+      // "delete the selected clip" when that box is empty.
+      if (inSearch && (searchRef.current?.value ?? "").length > 0) return;
+      e.preventDefault();
       const it = visible[selected];
-      if (it) del(it.id);
+      if (it) void del(it.id);
     }
   }
 
@@ -333,16 +507,23 @@ export function App() {
   return (
     <div className="app" onKeyDown={onKeyDown}>
       <header className="titlebar" data-tauri-drag-region>
-        <span
-          className="home-btn"
-          onClick={() => setShowSettings(false)}
+          <button
+            type="button"
+            className="home-btn"
+            onMouseDown={(e) => {
+              if (showSettings) e.preventDefault();
+            }}
+            onClick={() => {
+              if (showSettings) void leaveSettings();
+            }}
+          aria-label={tr("tray_show")}
           title={tr("tray_show")}
         >
           <MovoMark size={24} />
           <span className="brand">Movo</span>
-        </span>
+        </button>
         <span className="count" data-tauri-drag-region>
-          {visible.length} {tr("items")}
+          {phase === "loading" && items.length === 0 ? "" : `${visible.length} ${tr("items")}`}
         </span>
         {paused && (
           <span className="pause-badge" title={tr("paused")} data-tauri-drag-region>
@@ -355,18 +536,40 @@ export function App() {
           </span>
         )}
         <div className="win-controls">
-          <button className="tbtn" title={tr("theme")} onClick={toggleTheme}>
+          <button type="button" className="tbtn" aria-label={tr("theme")} title={tr("theme")} onClick={toggleTheme}>
             {theme === "dark" ? <Moon size={17} /> : <Sun size={17} />}
           </button>
           {!locked && (
-            <button className="tbtn" title={tr("settings")} onClick={() => setShowSettings((s) => !s)}>
+            <button
+              type="button"
+              className="tbtn"
+              aria-label={tr("settings")}
+              aria-pressed={showSettings}
+              title={tr("settings")}
+              onMouseDown={(e) => {
+                if (showSettings) e.preventDefault();
+              }}
+              onClick={() => {
+                if (showSettings) void leaveSettings();
+                else setShowSettings(true);
+              }}
+            >
               <SettingsIcon size={17} />
             </button>
           )}
-          <button className="tbtn" title={tr("minimize")} onClick={() => invoke("minimize_window")}>
+          <button type="button" className="tbtn" aria-label={tr("minimize")} title={tr("minimize")} onClick={() => invoke("minimize_window")}>
             <Minus size={17} />
           </button>
-          <button className="tbtn close" title={tr("close")} onClick={() => invoke("hide_overlay")}>
+          <button
+            type="button"
+            className="tbtn close"
+            aria-label={tr("close")}
+            title={tr("close")}
+            onClick={() => {
+              disarmPaste();
+              void invoke("hide_overlay");
+            }}
+          >
             <X size={17} />
           </button>
         </div>
@@ -379,34 +582,75 @@ export function App() {
           tr={tr}
           lang={lang}
           onLang={changeLang}
-          onClose={() => setShowSettings(false)}
+          onClose={() => void leaveSettings()}
+          onBindFlush={(fn) => {
+            flushSettings.current = fn;
+          }}
           flash={flash}
           refresh={() => setTick((n) => n + 1)}
         />
       ) : (
         <div className="body">
           <div className="left">
-            <input
-              ref={searchRef}
-              className="search"
-              autoFocus
-              placeholder={tr("search")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <div className="filters">
-              {filters.map((f) => (
+            <div className="search-row">
+              <input
+                ref={searchRef}
+                className="search"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={resultsReady}
+                aria-controls="history-list"
+                aria-activedescendant={visible[selected] ? `clip-${visible[selected].id}` : undefined}
+                aria-label={tr("search")}
+                autoFocus
+                placeholder={tr("search")}
+                value={query}
+                onChange={(e) => {
+                  setArmPaste(false);
+                  setQuery(e.target.value);
+                }}
+              />
+              {query.length > 0 && (
                 <button
-                  key={f}
-                  className={filter === f ? "chip active" : "chip"}
-                  onClick={() => setFilter(f)}
+                  type="button"
+                  className="search-clear"
+                  aria-label={tr("clear_search")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    disarmPaste();
+                    setQuery("");
+                    searchRef.current?.focus();
+                  }}
                 >
-                  {tr(filterLabel[f])}
+                  <X size={14} />
                 </button>
-              ))}
+              )}
+            </div>
+            <div className="filters" role="toolbar" aria-label={tr("nav_history")}>
+              <div className="filter-scroll">
+                {filters.map((f) => (
+                  <button
+                    type="button"
+                    key={f}
+                    className={filter === f ? "chip active" : "chip"}
+                    aria-pressed={filter === f}
+                    onClick={(e) => {
+                      setFilter(f);
+                      selectedIdRef.current = null;
+                      setSelected(0);
+                      e.currentTarget.scrollIntoView({ inline: "nearest", block: "nearest" });
+                    }}
+                  >
+                    {tr(filterLabel[f])}
+                  </button>
+                ))}
+              </div>
               <button
+                type="button"
                 className="chip snippet-add"
+                aria-label={tr("new_snippet")}
                 title={tr("new_snippet")}
+                aria-pressed={draft !== null}
                 onClick={() => setDraft(draft === null ? "" : null)}
               >
                 <Plus size={14} />
@@ -416,48 +660,110 @@ export function App() {
               <div className="compose">
                 <textarea
                   className="compose-input"
+                  aria-label={tr("new_snippet")}
                   autoFocus
                   placeholder={tr("snippet_placeholder")}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Escape") setDraft(null);
-                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveSnippet();
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setDraft(null);
+                    }
+                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                      e.preventDefault();
+                      void saveSnippet();
+                    }
                   }}
                 />
                 <div className="compose-actions">
-                  <button className="chip active" onClick={saveSnippet}>{tr("save")}</button>
-                  <button className="chip" onClick={() => setDraft(null)}>{tr("cancel")}</button>
+                  <button
+                    type="button"
+                    className="chip active"
+                    aria-keyshortcuts="Control+Enter Meta+Enter"
+                    onClick={() => void saveSnippet()}
+                  >
+                    {tr("save")}
+                    <kbd>{os === "macos" ? "⌘" : "Ctrl"}+↵</kbd>
+                  </button>
+                  <button type="button" className="chip" onClick={() => setDraft(null)}>{tr("cancel")}</button>
                 </div>
               </div>
             )}
-            <ul className="list">
-              {visible.length === 0 && <li className="empty">{tr("empty")}</li>}
-              {visible.map((it, i) => (
-                <li
-                  key={it.id}
-                  className={i === selected ? "row selected" : "row"}
-                  onMouseEnter={() => pick(i)}
-                  onClick={() => pick(i)}
-                  onDoubleClick={() => activate(it)}
-                >
-                  <span className={i < 9 ? "idx hot" : "idx"}>{i + 1}</span>
-                  <span className="kind">
-                    {it.is_sensitive ? <Lock size={15} className="kicon" /> : <KindIcon kind={it.kind} />}
-                  </span>
-                  {it.has_image ? (
-                    <RowThumb id={it.id} tr={tr} />
-                  ) : (
-                    <span className="preview">{it.preview_text}</span>
-                  )}
-                  {it.is_pinned && <Pin size={12} className="pin-dot" />}
-                  <span className="meta">{relTime(it.updated_at)}</span>
+            <ul
+              id="history-list"
+              ref={listRef}
+              className={resultsReady ? "list" : "list is-stale"}
+              role="listbox"
+              aria-label={tr("nav_history")}
+              aria-busy={!resultsReady && phase !== "error"}
+            >
+              {phase === "error" && (
+                <li className="empty" role="alert">
+                  <span>{tr("search_failed")}</span>
+                  <button type="button" className="chip" onClick={() => setTick((n) => n + 1)}>
+                    {tr("retry")}
+                  </button>
                 </li>
-              ))}
+              )}
+              {phase === "loading" && items.length === 0 && (
+                <li className="empty" role="status">{tr("loading")}</li>
+              )}
+              {phase === "ready" && visible.length === 0 && (
+                <li className="empty" role="status">
+                  {query.trim() ? tr("empty_search") : filter !== "all" ? tr("empty_filter") : tr("empty")}
+                </li>
+              )}
+              {phase !== "error" &&
+                visible.map((it, i) => {
+                  const label = [
+                    it.preview_text,
+                    it.is_pinned ? tr("pin") : "",
+                    it.is_favorite ? tr("favorite") : "",
+                    it.is_sensitive ? tr("sensitive") : "",
+                  ]
+                    .filter(Boolean)
+                    .join(", ");
+                  return (
+                    <li
+                      key={it.id}
+                      id={`clip-${it.id}`}
+                      role="option"
+                      aria-selected={i === selected}
+                      aria-label={label}
+                      className={i === selected ? "row selected" : "row"}
+                      onClick={() => pick(i)}
+                      onDoubleClick={() => void activate(it)}
+                    >
+                      <span className={i < 9 ? "idx hot" : "idx"}>{i + 1}</span>
+                      <span className="kind">
+                        {it.is_sensitive ? <Lock size={15} className="kicon" /> : <KindIcon kind={it.kind} />}
+                      </span>
+                      {it.has_image ? (
+                        <RowThumb id={it.id} tr={tr} />
+                      ) : (
+                        <span className="preview">{it.preview_text}</span>
+                      )}
+                      {it.is_pinned && <Pin size={12} className="pin-dot" aria-hidden />}
+                      <span className="meta">{relTime(it.updated_at, now)}</span>
+                    </li>
+                  );
+                })}
             </ul>
           </div>
           <div className="right">
-            <Detail item={visible[selected]} tr={tr} onPaste={activate} onStar={star} onPin={pin} onDelete={del} />
+            <Detail
+              item={phase === "error" ? undefined : visible[selected]}
+              now={now}
+              pasteBusy={pasteBusy}
+              copyShortcut={os === "macos" ? "⌘C" : "Ctrl+C"}
+              tr={tr}
+              onPaste={activate}
+              onCopy={copyOnly}
+              onStar={star}
+              onPin={pin}
+              onDelete={del}
+            />
           </div>
         </div>
       )}
@@ -465,7 +771,7 @@ export function App() {
       {needsAx && (
         <div className="ax-banner">
           <span>{tr("ax_needed")}</span>
-          <button
+          <button type="button"
             className="chip active"
             onClick={() => {
               invoke("open_accessibility_settings");
@@ -474,10 +780,19 @@ export function App() {
           >
             {tr("ax_open")}
           </button>
-          <button className="chip" onClick={() => setNeedsAx(false)}>{tr("close")}</button>
+          <button type="button" className="chip" onClick={() => setNeedsAx(false)}>{tr("close")}</button>
         </div>
       )}
-      {notice && <div className="notice">{notice}</div>}
+      {notice && (
+        <div className="notice" role="status">
+          <span>{notice.text}</span>
+          {notice.actionLabel && notice.onAction && (
+            <button type="button" className="chip" onClick={notice.onAction}>
+              {notice.actionLabel}
+            </button>
+          )}
+        </div>
+      )}
       {!showSettings && !locked && (
         <footer className="hints">
           <span><kbd>↑↓</kbd> {tr("hint_move")}</span>
@@ -493,15 +808,23 @@ export function App() {
 // Detail pane (right column): full content of the selected item + actions.
 function Detail({
   item,
+  now,
+  pasteBusy,
+  copyShortcut,
   tr,
   onPaste,
+  onCopy,
   onStar,
   onPin,
   onDelete,
 }: {
   item: Item | undefined;
+  now: number;
+  pasteBusy: boolean;
+  copyShortcut: string;
   tr: (k: Key) => string;
   onPaste: (it: Item) => void;
+  onCopy: (it: Item) => void;
   onStar: (id: string) => void;
   onPin: (id: string) => void;
   onDelete: (id: string) => void;
@@ -524,7 +847,7 @@ function Detail({
           <span>· {(item.plain_text ?? item.preview_text).length} {tr("chars")}</span>
         )}
         {item.has_html && <span className="meta-rich">· {tr("rich_text")}</span>}
-        <span>· {relTime(item.updated_at)}</span>
+        <span>· {relTime(item.updated_at, now)}</span>
         {item.is_sensitive && (
           <span className="meta-sensitive">
             · <Lock size={12} /> {tr("sensitive")}
@@ -533,7 +856,7 @@ function Detail({
       </div>
       <div className="detail-body">
         {item.has_image ? (
-          <ImagePreview id={item.id} />
+          <ImagePreview id={item.id} alt={item.preview_text || tr("kind_image")} />
         ) : item.kind === "files" ? (
           <ul className="file-list">
             {(item.plain_text ?? "").split("\n").map((path, i) => (
@@ -547,16 +870,35 @@ function Detail({
         )}
       </div>
       <div className="detail-actions">
-        <button className="chip active" onClick={() => onPaste(item)}>
+        <button type="button" className="chip active" disabled={pasteBusy} onClick={() => onPaste(item)}>
           <CornerDownLeft size={15} /> {tr("hint_paste")}
         </button>
-        <button className="chip" onClick={() => onStar(item.id)}>
+        <button
+          type="button"
+          className="chip"
+          aria-keyshortcuts="Control+C Meta+C"
+          onClick={() => onCopy(item)}
+        >
+          {tr("copy")}
+          <kbd>{copyShortcut}</kbd>
+        </button>
+        <button
+          type="button"
+          className="chip"
+          aria-pressed={item.is_favorite}
+          onClick={() => onStar(item.id)}
+        >
           <Star size={15} fill={item.is_favorite ? "currentColor" : "none"} /> {tr("favorite")}
         </button>
-        <button className={item.is_pinned ? "chip active" : "chip"} onClick={() => onPin(item.id)}>
+        <button
+          type="button"
+          className={item.is_pinned ? "chip active" : "chip"}
+          aria-pressed={item.is_pinned}
+          onClick={() => onPin(item.id)}
+        >
           <Pin size={15} fill={item.is_pinned ? "currentColor" : "none"} /> {tr("pin")}
         </button>
-        <button className="chip" onClick={() => onDelete(item.id)}>
+        <button type="button" className="chip" onClick={() => onDelete(item.id)}>
           <Trash2 size={15} /> {tr("delete")}
         </button>
       </div>
@@ -587,6 +929,8 @@ function PinGate({ tr, onUnlock }: { tr: (k: Key) => string; onUnlock: () => voi
         type="password"
         inputMode="numeric"
         autoFocus
+        aria-label={tr("pin_enter")}
+        aria-invalid={err}
         placeholder={tr("pin_enter")}
         value={pin}
         onChange={(e) => {
@@ -598,7 +942,7 @@ function PinGate({ tr, onUnlock }: { tr: (k: Key) => string; onUnlock: () => voi
         }}
       />
       {err && <div className="pin-err">{tr("pin_wrong")}</div>}
-      <button className="chip active" onClick={submit}>
+      <button type="button" className="chip active" onClick={submit}>
         {tr("unlock")}
       </button>
     </div>
@@ -661,9 +1005,9 @@ function UpdateRow({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) =
       </div>
       <div className="set-row-ctl">
         {status === "available" ? (
-          <button className="chip active" onClick={doInstall}>{tr("update_install")}</button>
+          <button type="button" className="chip active" onClick={doInstall}>{tr("update_install")}</button>
         ) : (
-          <button
+          <button type="button"
             className="chip"
             disabled={status === "checking" || status === "installing"}
             onClick={doCheck}
@@ -685,6 +1029,7 @@ function Settings({
   lang,
   onLang,
   onClose,
+  onBindFlush,
   flash,
   refresh,
 }: {
@@ -692,6 +1037,7 @@ function Settings({
   lang: Lang;
   onLang: (l: Lang) => void;
   onClose: () => void;
+  onBindFlush: (fn: (() => Promise<void>) | null) => void;
   flash: (m: string) => void;
   refresh: () => void;
 }) {
@@ -714,13 +1060,36 @@ function Settings({
   const [cat, setCat] = useState<"general" | "history" | "devices">("general");
   const [os, setOs] = useState("windows");
   const [recording, setRecording] = useState(false);
+  const limitsDirty = useRef(false);
+  const committedLimits = useRef<{ max_items: number | null; retention_days: number | null }>({
+    max_items: null,
+    retention_days: null,
+  });
+  const hotkeyRef = useRef("");
+  const appsRef = useRef<string[]>([]);
+  const writeChain = useRef(Promise.resolve());
+
+  function enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = writeChain.current.then(fn, fn);
+    writeChain.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   useEffect(() => {
     invoke<Config>("get_config").then((c) => {
       setHotkey(c.hotkey ?? "");
+      hotkeyRef.current = c.hotkey ?? "";
       setApps(c.excluded_apps);
+      appsRef.current = c.excluded_apps;
       setMaxItems(c.max_items?.toString() ?? "");
       setRetentionDays(c.retention_days?.toString() ?? "");
+      committedLimits.current = {
+        max_items: c.max_items,
+        retention_days: c.retention_days,
+      };
     });
     invoke<string | null>("active_hotkey").then(setActiveHotkey).catch(() => {});
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
@@ -738,10 +1107,18 @@ function Settings({
 
   async function savePin() {
     const pin = (pinDraft ?? "").trim();
-    await invoke("set_pin", { pin });
-    setPinSet(pin.length > 0);
-    setPinDraft(null);
-    flash(pin ? tr("pin_saved") : tr("pin_cleared"));
+    if (pin && !/^\d{4,}$/.test(pin)) {
+      flash(tr("pin_invalid"));
+      return;
+    }
+    try {
+      await invoke("set_pin", { pin });
+      setPinSet(pin.length > 0);
+      setPinDraft(null);
+      flash(pin ? tr("pin_saved") : tr("pin_cleared"));
+    } catch {
+      flash(tr("pin_invalid"));
+    }
   }
   async function clearPin() {
     await invoke("set_pin", { pin: "" });
@@ -751,15 +1128,25 @@ function Settings({
   }
 
   async function applyHotkey(accel: string) {
+    setRecording(false);
+    const previous = hotkeyRef.current;
+    setHotkey(accel);
     try {
-      const active = await invoke<string>("set_hotkey", { accel });
-      setHotkey(accel);
+      // Commit the field only after the shortcut is actually registered.
+      // A later set_config reads hotkeyRef and would otherwise store a chord
+      // that never took effect.
+      const active = await enqueue(async () => {
+        const registered = await invoke<string>("set_hotkey", { accel });
+        hotkeyRef.current = accel;
+        return registered;
+      });
       setActiveHotkey(active);
       flash(`${tr("hotkey_label")}: ${prettyAccel(active, os)}`);
     } catch (e) {
+      hotkeyRef.current = previous;
+      setHotkey(previous);
       flash(`${tr("hotkey_label")}: ${e}`);
     }
-    setRecording(false);
   }
 
   useEffect(() => {
@@ -777,78 +1164,111 @@ function Settings({
     return Number.isFinite(n) && n > 0 ? n : null;
   }
 
+  function configWith(patch: Partial<Config>): Config {
+    return {
+      hotkey: (hotkeyRef.current || "").trim() || null,
+      excluded_apps: patch.excluded_apps ?? appsRef.current,
+      max_items: patch.max_items !== undefined ? patch.max_items : committedLimits.current.max_items,
+      retention_days:
+        patch.retention_days !== undefined
+          ? patch.retention_days
+          : committedLimits.current.retention_days,
+    };
+  }
+
+  async function persistExclusions(nextApps: string[]) {
+    await enqueue(() => invoke("set_config", { config: configWith({ excluded_apps: nextApps }) }));
+    appsRef.current = nextApps;
+  }
+
+  async function persistLimits() {
+    if (!limitsDirty.current) return;
+    if (!hotkeyOk) {
+      flash(tr("hotkey_invalid"));
+      throw new Error("invalid hotkey");
+    }
+    const max_items = toLimit(maxItems);
+    const retention_days = toLimit(retentionDays);
+    // Claim the edit before the await. Blur and 完成 can both fire, and the
+    // second call must not write the limits again or cancel the close.
+    limitsDirty.current = false;
+    let removed = 0;
+    try {
+      removed = await enqueue(() =>
+        invoke<number>("set_config", { config: configWith({ max_items, retention_days }) }),
+      );
+    } catch {
+      limitsDirty.current = true;
+      flash(tr("save_failed"));
+      throw new Error("save failed");
+    }
+    committedLimits.current = { max_items, retention_days };
+    refresh();
+    if (removed > 0) flash(tf(lang, "pruned", { n: removed }));
+  }
+
+  useEffect(() => {
+    onBindFlush(() => persistLimits());
+    return () => onBindFlush(null);
+  });
+
   async function toggleAutostart() {
     const next = !autostart;
     try {
       await invoke("set_autostart", { enabled: next });
       setAutostart(next);
     } catch {
-      flash("Could not change launch-at-login");
+      flash(tr("autostart_failed"));
     }
   }
 
-  async function save() {
-    if (!hotkeyOk) {
-      flash("Invalid hotkey — fix or clear it");
-      return;
-    }
-    const config: Config = {
-      hotkey: hotkey.trim() || null,
-      excluded_apps: apps,
-      max_items: toLimit(maxItems),
-      retention_days: toLimit(retentionDays),
-    };
-    try {
-      await invoke("set_config", { config });
-      flash("Saved");
-      refresh();
-      onClose();
-    } catch {
-      flash("Could not save settings");
-    }
+  function armClear(which: "before" | "history" | "all") {
+    setConfirmBefore(which === "before");
+    setConfirmClear(which === "history");
+    setConfirmAll(which === "all");
   }
 
   async function clearHistory() {
     if (!confirmClear) {
-      setConfirmClear(true);
+      armClear("history");
       return;
     }
     try {
       const n = await invoke<number>("clear_history", { keepFavorites: true });
-      flash(`Cleared ${n}`);
+      flash(tf(lang, "cleared", { n }));
       refresh();
     } catch {
-      flash("Could not clear history");
+      flash(tr("clear_failed"));
     }
     setConfirmClear(false);
   }
 
   async function clearAll() {
     if (!confirmAll) {
-      setConfirmAll(true);
+      armClear("all");
       return;
     }
     try {
       const n = await invoke<number>("clear_history", { keepFavorites: false });
-      flash(`Cleared ${n}`);
+      flash(tf(lang, "cleared", { n }));
       refresh();
     } catch {
-      flash("Could not clear history");
+      flash(tr("clear_failed"));
     }
     setConfirmAll(false);
   }
 
   async function clearBefore() {
     if (!confirmBefore) {
-      setConfirmBefore(true);
+      armClear("before");
       return;
     }
     try {
       const n = await invoke<number>("clear_history_before", { days: Number(clearDays) });
-      flash(`Cleared ${n}`);
+      flash(tf(lang, "cleared", { n }));
       refresh();
     } catch {
-      flash("Could not clear history");
+      flash(tr("clear_failed"));
     }
     setConfirmBefore(false);
   }
@@ -856,24 +1276,59 @@ function Settings({
   async function exportHistory() {
     try {
       const path = await invoke<string>("export_history");
-      flash(`${tr("export")} → ${path}`);
-    } catch (e) {
-      flash(`Export failed: ${e}`);
+      flash(tf(lang, "export_done", { path }));
+    } catch {
+      flash(tr("export_failed"));
     }
   }
 
-  function addApp() {
+  async function addApp() {
     const a = newApp.trim();
-    if (a && !apps.includes(a)) setApps([...apps, a]);
     setNewApp("");
+    if (!a || apps.includes(a)) return;
+    const next = [...apps, a];
+    setApps(next);
+    try {
+      await persistExclusions(next);
+    } catch {
+      setApps(apps);
+      flash(tr("save_failed"));
+    }
+  }
+
+  async function removeApp(name: string) {
+    const next = apps.filter((x) => x !== name);
+    setApps(next);
+    try {
+      await persistExclusions(next);
+    } catch {
+      setApps(apps);
+      flash(tr("save_failed"));
+    }
   }
 
   return (
-    <div className="settings">
+    <div
+      className="settings"
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        if (confirmBefore || confirmClear || confirmAll) {
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmBefore(false);
+          setConfirmClear(false);
+          setConfirmAll(false);
+          return;
+        }
+        if (pinDraft !== null || recording) return;
+        e.preventDefault();
+        onClose();
+      }}
+    >
       <div className="set-cols">
         <nav className="set-nav">
           {(["general", "history", "devices"] as const).map((c) => (
-            <button
+            <button type="button"
               key={c}
               className={cat === c ? "nav-item active" : "nav-item"}
               onClick={() => setCat(c)}
@@ -886,14 +1341,13 @@ function Settings({
         <div className="set-pane">
           {cat === "general" && (
             <div className="set-group">
-              <h3 className="set-group-h">{tr("nav_general")}</h3>
               <div className="set-row">
                 <div className="set-row-label">
                   <span className="set-row-title">{tr("language")}</span>
                 </div>
                 <div className="set-row-ctl">
-                  <button className={lang === "en" ? "chip active" : "chip"} onClick={() => onLang("en")}>English</button>
-                  <button className={lang === "zh" ? "chip active" : "chip"} onClick={() => onLang("zh")}>简体中文</button>
+                  <button type="button" className={lang === "en" ? "chip active" : "chip"} onClick={() => onLang("en")}>English</button>
+                  <button type="button" className={lang === "zh" ? "chip active" : "chip"} onClick={() => onLang("zh")}>简体中文</button>
                 </div>
               </div>
               <div className="set-row stack">
@@ -910,8 +1364,13 @@ function Settings({
                       onBlur={() => setRecording(false)}
                       onKeyDown={(e) => {
                         e.preventDefault();
+                        e.stopPropagation();
+                        if (e.key === "Escape") {
+                          setRecording(false);
+                          return;
+                        }
                         const a = accelFromEvent(e);
-                        if (a) applyHotkey(a);
+                        if (a) void applyHotkey(a);
                       }}
                     />
                   ) : (
@@ -923,8 +1382,9 @@ function Settings({
                           : tr("hotkey_auto")}
                     </span>
                   )}
-                  <button className="chip" onClick={() => setRecording(true)}>{tr("hotkey_record")}</button>
-                  <button className="chip" onClick={() => applyHotkey("")}>{tr("hotkey_auto")}</button>
+                  {!hotkeyOk && hotkey && <span className="set-bad">{tr("invalid")}</span>}
+                  <button type="button" className="chip" onClick={() => setRecording(true)}>{tr("hotkey_record")}</button>
+                  <button type="button" className="chip" onClick={() => void applyHotkey("")}>{tr("hotkey_auto")}</button>
                 </div>
               </div>
               <div className="set-row">
@@ -933,7 +1393,7 @@ function Settings({
                 </div>
                 <div className="set-row-ctl">
                   <label className="switch">
-                    <input type="checkbox" role="switch" checked={autostart} onChange={toggleAutostart} />
+                    <input type="checkbox" role="switch" aria-label={tr("launch_login")} checked={autostart} onChange={toggleAutostart} />
                     <span className="track" />
                   </label>
                 </div>
@@ -945,7 +1405,7 @@ function Settings({
                 </div>
                 <div className="set-row-ctl">
                   <label className="switch">
-                    <input type="checkbox" role="switch" checked={paused} onChange={togglePaused} />
+                    <input type="checkbox" role="switch" aria-label={tr("pause_capture")} checked={paused} onChange={togglePaused} />
                     <span className="track" />
                   </label>
                 </div>
@@ -957,11 +1417,11 @@ function Settings({
                 </div>
                 {pinDraft === null ? (
                   <div className="set-row-ctl">
-                    <button className="chip" onClick={() => setPinDraft("")}>
+                    <button type="button" className="chip" onClick={() => setPinDraft("")}>
                       {tr(pinSet ? "pin_change" : "pin_set")}
                     </button>
                     {pinSet && (
-                      <button className="chip" onClick={clearPin}>{tr("do_clear")}</button>
+                      <button type="button" className="chip" onClick={clearPin}>{tr("do_clear")}</button>
                     )}
                   </div>
                 ) : (
@@ -974,13 +1434,17 @@ function Settings({
                       placeholder={tr("pin_placeholder")}
                       value={pinDraft}
                       onChange={(e) => setPinDraft(e.target.value)}
+                      aria-label={tr("pin_placeholder")}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") savePin();
-                        if (e.key === "Escape") setPinDraft(null);
+                        if (e.key === "Enter") void savePin();
+                        if (e.key === "Escape") {
+                          e.stopPropagation();
+                          setPinDraft(null);
+                        }
                       }}
                     />
-                    <button className="chip active" onClick={savePin}>{tr("save")}</button>
-                    <button className="chip" onClick={() => setPinDraft(null)}>{tr("cancel")}</button>
+                    <button type="button" className="chip active" onClick={savePin}>{tr("save")}</button>
+                    <button type="button" className="chip" onClick={() => setPinDraft(null)}>{tr("cancel")}</button>
                   </div>
                 )}
               </div>
@@ -1001,9 +1465,13 @@ function Settings({
                       className="search"
                       type="number"
                       min="1"
+                      aria-label={tr("max_items")}
                       value={maxItems}
-                      placeholder={tr("max_items")}
-                      onChange={(e) => setMaxItems(e.target.value)}
+                      onChange={(e) => {
+                        limitsDirty.current = true;
+                        setMaxItems(e.target.value);
+                      }}
+                      onBlur={() => void persistLimits().catch(() => {})}
                     />
                   </div>
                 </div>
@@ -1016,9 +1484,13 @@ function Settings({
                       className="search"
                       type="number"
                       min="1"
+                      aria-label={tr("keep_days")}
                       value={retentionDays}
-                      placeholder={tr("keep_days")}
-                      onChange={(e) => setRetentionDays(e.target.value)}
+                      onChange={(e) => {
+                        limitsDirty.current = true;
+                        setRetentionDays(e.target.value);
+                      }}
+                      onBlur={() => void persistLimits().catch(() => {})}
                     />
                   </div>
                 </div>
@@ -1040,6 +1512,7 @@ function Settings({
                   <div className="set-row-ctl">
                     <select
                       className="search"
+                      aria-label={tr("clear_before")}
                       value={clearDays}
                       onChange={(e) => {
                         setClearDays(e.target.value);
@@ -1050,10 +1523,9 @@ function Settings({
                         <option key={d} value={d}>{d} {tr("days_unit")}</option>
                       ))}
                     </select>
-                    <button
+                    <button type="button"
                       className={confirmBefore ? "chip active" : "chip"}
-                      onClick={clearBefore}
-                      onMouseLeave={() => setConfirmBefore(false)}
+                      onClick={() => void clearBefore()}
                     >
                       {confirmBefore ? tr("clear_confirm") : tr("do_clear")}
                     </button>
@@ -1064,10 +1536,9 @@ function Settings({
                     <span className="set-row-title">{tr("clear_history")}</span>
                   </div>
                   <div className="set-row-ctl">
-                    <button
+                    <button type="button"
                       className={confirmClear ? "chip active" : "chip"}
-                      onClick={clearHistory}
-                      onMouseLeave={() => setConfirmClear(false)}
+                      onClick={() => void clearHistory()}
                     >
                       {confirmClear ? tr("clear_confirm") : tr("do_clear")}
                     </button>
@@ -1078,10 +1549,9 @@ function Settings({
                     <span className="set-row-title">{tr("clear_all")}</span>
                   </div>
                   <div className="set-row-ctl">
-                    <button
+                    <button type="button"
                       className={confirmAll ? "chip active" : "chip"}
-                      onClick={clearAll}
-                      onMouseLeave={() => setConfirmAll(false)}
+                      onClick={() => void clearAll()}
                     >
                       {confirmAll ? tr("clear_confirm") : tr("do_clear")}
                     </button>
@@ -1092,7 +1562,7 @@ function Settings({
                     <span className="set-row-title">{tr("export")}</span>
                   </div>
                   <div className="set-row-ctl">
-                    <button className="chip" onClick={exportHistory}>{tr("do_export")}</button>
+                    <button type="button" className="chip" onClick={exportHistory}>{tr("do_export")}</button>
                   </div>
                 </div>
               </div>
@@ -1104,7 +1574,7 @@ function Settings({
                   {apps.map((a) => (
                     <li key={a} className="row">
                       <span className="preview">{a}</span>
-                      <button className="act" title={tr("remove")} onClick={() => setApps(apps.filter((x) => x !== a))}>
+                      <button type="button" className="act" aria-label={tr("remove")} title={tr("remove")} onClick={() => void removeApp(a)}>
                         <X size={14} />
                       </button>
                     </li>
@@ -1120,25 +1590,33 @@ function Settings({
                       if (e.key === "Enter") addApp();
                     }}
                   />
-                  <button className="chip" onClick={addApp}>{tr("add")}</button>
+                  <button type="button" className="chip" onClick={addApp}>{tr("add")}</button>
                 </div>
               </div>
             </>
           )}
 
-          {cat === "devices" && <Devices tr={tr} flash={flash} />}
+          {cat === "devices" && <Devices tr={tr} lang={lang} flash={flash} />}
         </div>
       </div>
 
       <div className="set-actions">
-        <button className="chip" onClick={onClose}>{tr("cancel")}</button>
-        <button className="chip active" onClick={save}>{tr("save")}</button>
+        <button
+          type="button"
+          className="chip active"
+          // Keep the field focused so its blur-save cannot re-render between
+          // mousedown and click and drop this close.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onClose}
+        >
+          {tr("done")}
+        </button>
       </div>
     </div>
   );
 }
 
-function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => void }) {
+function Devices({ tr, lang, flash }: { tr: (k: Key) => string; lang: Lang; flash: (m: string) => void }) {
   const [info, setInfo] = useState<SyncInfo | null>(null);
   const [devices, setDevices] = useState<DeviceRow[]>([]);
   const [pairing, setPairing] = useState<PairingInfo | null>(null);
@@ -1155,12 +1633,12 @@ function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => 
     refresh();
     const uns = [
       listen<string>("device-paired", (e) => {
-        flash(`Paired ${e.payload}`);
+        flash(tf(lang, "paired", { name: e.payload }));
         setPairing(null);
         refresh();
       }),
-      listen<string>("pairing-failed", (e) => {
-        flash(`Pairing failed: ${e.payload}`);
+      listen<string>("pairing-failed", () => {
+        flash(tr("pairing_failed"));
         setPairing(null);
       }),
     ];
@@ -1172,8 +1650,8 @@ function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => 
     setBusy(true);
     try {
       setPairing(await invoke<PairingInfo>("pairing_start"));
-    } catch (err) {
-      flash(`Could not start pairing: ${err}`);
+    } catch {
+      flash(tr("pairing_start_failed"));
     } finally {
       setBusy(false);
     }
@@ -1183,13 +1661,13 @@ function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => 
     setBusy(true);
     try {
       await invoke("pairing_join", { token: joinToken.trim(), code: joinCode.trim() });
-      flash("Joined");
+      flash(tr("joined"));
       setShowJoin(false);
       setJoinToken("");
       setJoinCode("");
       refresh();
-    } catch (err) {
-      flash(`Join failed: ${err}`);
+    } catch {
+      flash(tr("join_failed"));
     } finally {
       setBusy(false);
     }
@@ -1198,22 +1676,24 @@ function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => 
     try {
       await invoke("remove_device", { recipient });
       refresh();
-    } catch (err) {
-      flash(`Could not revoke: ${err}`);
+    } catch {
+      flash(tr("revoke_failed"));
     }
   }
 
   return (
     <div className="set-group devices">
-      <h3 className="set-group-h">
-        {tr("devices")}{info ? ` — ${tr("this_device")}: ${info.name}` : ""}
-      </h3>
+      {info && (
+        <h3 className="set-group-h">
+          {tr("this_device")} · {info.name}
+        </h3>
+      )}
       <ul className="excl">
         {devices.length === 0 && <li className="empty">{tr("no_devices")}</li>}
         {devices.map((d) => (
           <li key={d.recipient} className="row">
             <span className="preview" title={d.recipient}>{d.name}</span>
-            <button className="act" title={tr("revoke")} onClick={() => revoke(d.recipient)}><X size={14} /></button>
+            <button type="button" className="act" aria-label={tr("revoke")} title={tr("revoke")} onClick={() => revoke(d.recipient)}><X size={14} /></button>
           </li>
         ))}
       </ul>
@@ -1242,26 +1722,33 @@ function Devices({ tr, flash }: { tr: (k: Key) => string; flash: (m: string) => 
               placeholder={tr("six_digit")}
               onChange={(e) => setJoinCode(e.target.value)}
             />
-            <button className="chip active" disabled={busy} onClick={doJoin}>{tr("join")}</button>
-            <button className="chip" onClick={() => setShowJoin(false)}>{tr("cancel")}</button>
+            <button type="button" className="chip active" disabled={busy} onClick={doJoin}>{tr("join")}</button>
+            <button type="button" className="chip" onClick={() => setShowJoin(false)}>{tr("cancel")}</button>
           </div>
         </div>
       ) : (
         <div className="excl-add">
-          <button className="chip" disabled={busy} onClick={startPairing}>{tr("add_device")}</button>
-          <button className="chip" disabled={busy} onClick={() => setShowJoin(true)}>{tr("enter_code")}</button>
+          <button type="button" className="chip" disabled={busy} onClick={startPairing}>{tr("add_device")}</button>
+          <button type="button" className="chip" disabled={busy} onClick={() => setShowJoin(true)}>{tr("enter_code")}</button>
         </div>
       )}
     </div>
   );
 }
 
-function ImagePreview({ id }: { id: string }) {
+function ImagePreview({ id, alt }: { id: string; alt: string }) {
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
-    invoke<string | null>("image_data", { id }).then(setSrc);
+    let alive = true;
+    setSrc(null);
+    invoke<string | null>("image_data", { id }).then((next) => {
+      if (alive) setSrc(next);
+    });
+    return () => {
+      alive = false;
+    };
   }, [id]);
-  return src ? <img className="thumb" src={src} alt="" /> : <span>image…</span>;
+  return src ? <img className="thumb" src={src} alt={alt} /> : <span>{alt}</span>;
 }
 
 // Small inline thumbnail for image rows in the list (#3). ponytail: loads the
@@ -1270,11 +1757,19 @@ function ImagePreview({ id }: { id: string }) {
 function RowThumb({ id, tr }: { id: string; tr: (k: Key) => string }) {
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
-    invoke<string | null>("image_data", { id }).then(setSrc);
+    let alive = true;
+    setSrc(null);
+    invoke<string | null>("image_data", { id }).then((next) => {
+      if (alive) setSrc(next);
+    });
+    return () => {
+      alive = false;
+    };
   }, [id]);
+  const label = tr("kind_image");
   return (
     <span className="preview preview-img">
-      {src ? <img className="row-thumb" src={src} alt="" /> : tr("kind_image")}
+      {src ? <img className="row-thumb" src={src} alt={label} /> : label}
     </span>
   );
 }

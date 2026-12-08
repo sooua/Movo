@@ -250,11 +250,15 @@ impl SyncNode {
     }
 
     /// `bincode(Vec<sealed row>)` for every local row with `hlc > cursor`.
+    /// Sensitive rows are omitted: PRIVACY.md promises tokens and high-entropy
+    /// secrets never leave the device, even to a paired peer. [`Store::merge`]
+    /// also refuses to accept one, so an older peer cannot push a secret in.
     fn encode_changes(&self, cursor: Option<&str>) -> Result<Vec<u8>> {
         let rows = self.store.changes_since(cursor)?;
         let key = self.keys.current_key();
         let sealed = rows
             .iter()
+            .filter(|row| !row.is_sensitive)
             .map(|row| {
                 let raw = bincode::serialize(row)?;
                 key.seal(&raw, ALPN)
@@ -536,6 +540,38 @@ mod tests {
         assert!(
             a_store.meta_get(&key).unwrap().is_some(),
             "watermark for the peer is persisted for restart resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn sensitive_rows_are_not_synced() {
+        let gk = GroupKey::generate();
+        let (a, a_store, _ka) = node(&gk).await;
+        let (b, b_store, _kb) = node(&gk).await;
+
+        a_store
+            .insert(&text("normal clip"), None, false, "")
+            .unwrap();
+        a_store
+            .insert(&text("sk-supersecretvalue1234567890"), None, true, "key")
+            .unwrap();
+        sync(&a, &b).await;
+
+        let on_b = b_store.list(100).unwrap();
+        assert_eq!(on_b.len(), 1, "only the ordinary clip is synced");
+        assert_eq!(on_b[0].preview_text, "normal clip");
+        assert!(
+            b_store.search("supersecret", 10).unwrap().is_empty(),
+            "secret text must not reach the peer"
+        );
+        // The other direction too: B must not be able to push a secret to A.
+        b_store
+            .insert(&text("ghp_abcdefghijklmnopqrstuvwxyz0123456789"), None, true, "key")
+            .unwrap();
+        sync(&b, &a).await;
+        assert!(
+            a_store.search("ghp_", 10).unwrap().is_empty(),
+            "secret pushed the other way is dropped"
         );
     }
 
