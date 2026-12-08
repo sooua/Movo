@@ -305,12 +305,15 @@ test("empty history, no matches, a filter, and a search failure are different st
   });
   await search.fill("预算");
   await expect(page.getByRole("alert")).toContainText("搜索失败");
+  // Enter on a failed search must not arm a paste that fires on retry.
+  await search.press("Enter");
   await page.evaluate(() => {
     window.__movoE2E.failSearch = false;
   });
   await page.getByRole("button", { name: "重试" }).click();
   await expect(page.getByRole("option", { name: /明天开会讨论预算/ })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect.poll(() => pastes(page)).toEqual([]);
 });
 
 test("Enter in a snippet inserts a newline and does not paste", async ({ page }) => {

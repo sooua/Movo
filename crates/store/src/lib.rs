@@ -788,12 +788,17 @@ fn migrate(conn: &Connection) -> Result<String> {
         )
         .optional()?;
     if fts_version.as_deref() != Some(FTS_INDEX_VERSION) {
-        rebuild_fts(conn)?;
-        conn.execute(
+        // One transaction: a single commit instead of one per row (a large
+        // history otherwise stalls the first launch after upgrade), and a crash
+        // mid-rebuild leaves the old index and marker intact.
+        let tx = conn.unchecked_transaction()?;
+        rebuild_fts(&tx)?;
+        tx.execute(
             "INSERT INTO sync_meta (key, value) VALUES ('fts_index', ?1) \
              ON CONFLICT(key) DO UPDATE SET value = ?1",
             params![FTS_INDEX_VERSION],
         )?;
+        tx.commit()?;
     }
     Ok(device_id)
 }
@@ -817,11 +822,9 @@ fn rebuild_fts(conn: &Connection) -> Result<()> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut insert = conn.prepare("INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)")?;
     for (id, preview, plain) in rows {
-        conn.execute(
-            "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
-            params![id, fts_body(preview, plain.as_deref())],
-        )?;
+        insert.execute(params![id, fts_body(preview, plain.as_deref())])?;
     }
     Ok(())
 }

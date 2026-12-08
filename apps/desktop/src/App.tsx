@@ -458,6 +458,9 @@ export function App() {
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (!resultsReady) {
+        // After a failed search there is nothing to wait for. Arming here would
+        // paste the moment the user clicks 重试, which they did not ask for.
+        if (phase === "error") return;
         suppressArmedPaste.current = false;
         setArmPaste(true);
         return;
