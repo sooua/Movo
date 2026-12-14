@@ -190,6 +190,45 @@ pub fn verify_pin(pin: &str, hash: &str) -> bool {
     }
 }
 
+/// Header of a password-sealed file: magic, then the format version.
+const PASSWORD_MAGIC: &[u8; 8] = b"MOVOPW01";
+const SALT_LEN: usize = 16;
+
+/// Derive a 32-byte key from a password with Argon2id (default parameters).
+fn password_key(password: &str, salt: &[u8]) -> Result<GroupKey> {
+    let mut key = [0u8; KEY_LEN];
+    argon2::Argon2::default()
+        .hash_password_into(password.as_bytes(), salt, &mut key)
+        .map_err(|e| anyhow!("argon2 derive: {e}"))?;
+    Ok(GroupKey(key))
+}
+
+/// Encrypt `plaintext` with a key derived from `password` (Argon2id, random
+/// salt) under XChaCha20-Poly1305. Layout: `magic || salt || nonce || ct+tag`;
+/// the header is authenticated, so a changed salt or version fails to open.
+pub fn seal_with_password(password: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+    let salt: [u8; SALT_LEN] = random_bytes();
+    let mut header = Vec::with_capacity(PASSWORD_MAGIC.len() + SALT_LEN);
+    header.extend_from_slice(PASSWORD_MAGIC);
+    header.extend_from_slice(&salt);
+    let sealed = password_key(password, &salt)?.seal(plaintext, &header)?;
+    header.extend_from_slice(&sealed);
+    Ok(header)
+}
+
+/// Reverse of [`seal_with_password`]. Fails on a wrong password, a file that is
+/// not in this format, or any tampering.
+pub fn open_with_password(password: &str, data: &[u8]) -> Result<Vec<u8>> {
+    let head = PASSWORD_MAGIC.len() + SALT_LEN;
+    if data.len() < head || &data[..PASSWORD_MAGIC.len()] != PASSWORD_MAGIC {
+        return Err(anyhow!("not a Movo encrypted file"));
+    }
+    let (header, sealed) = data.split_at(head);
+    password_key(password, &header[PASSWORD_MAGIC.len()..])?
+        .open(sealed, header)
+        .map_err(|_| anyhow!("wrong password or damaged file"))
+}
+
 /// Fill an array of any length from the OS CSPRNG.
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
@@ -200,6 +239,19 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_seal_roundtrip_and_rejects() {
+        let sealed = seal_with_password("correct horse", b"backup bytes").unwrap();
+        assert_eq!(open_with_password("correct horse", &sealed).unwrap(), b"backup bytes");
+        assert!(open_with_password("wrong", &sealed).is_err());
+        let mut tampered = sealed.clone();
+        tampered[10] ^= 1; // salt byte
+        assert!(open_with_password("correct horse", &tampered).is_err());
+        assert!(open_with_password("correct horse", b"plain file").is_err());
+        // Fresh salt and nonce every time.
+        assert_ne!(sealed, seal_with_password("correct horse", b"backup bytes").unwrap());
+    }
 
     #[test]
     fn seal_open_roundtrip() {

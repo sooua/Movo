@@ -144,6 +144,24 @@ pub fn write_text(text: &str) -> Result<()> {
         .map_err(|e| anyhow!("set_text: {e}"))
 }
 
+/// Write text marked "do not record", so clipboard history tools (Movo's own
+/// watcher included) skip it. For text that only passes through the
+/// clipboard on its way into another app, like an expanded abbreviation.
+pub fn write_text_concealed(text: &str) -> Result<()> {
+    use clipboard_rs::common::ClipboardContent;
+    #[cfg(target_os = "macos")]
+    let marker = "org.nspasteboard.TransientType";
+    #[cfg(not(target_os = "macos"))]
+    let marker = "ExcludeClipboardContentFromMonitorProcessing";
+    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = ClipboardContext::new().map_err(|e| anyhow!("clipboard open: {e}"))?;
+    ctx.set(vec![
+        ClipboardContent::Text(text.to_owned()),
+        ClipboardContent::Other(marker.to_owned(), vec![0]),
+    ])
+    .map_err(|e| anyhow!("set concealed text: {e}"))
+}
+
 /// Write rich text back: both HTML (formatted paste target) and a plain-text
 /// fallback in one clipboard set, so plain-text fields still receive something.
 pub fn write_html(html: &str, plain: &str) -> Result<()> {
@@ -274,5 +292,8 @@ mod tests {
         assert!(read_current().unwrap().is_none());
         write_text("ordinary text").unwrap();
         assert!(read_current().unwrap().is_some());
+        write_text_concealed("expanded snippet").unwrap();
+        assert!(read_current().unwrap().is_none());
+        assert_eq!(read_text().as_deref(), Some("expanded snippet"));
     }
 }

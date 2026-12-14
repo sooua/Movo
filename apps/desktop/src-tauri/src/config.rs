@@ -28,6 +28,17 @@ pub struct Config {
     pub sensitive_ttl_minutes: Option<u32>,
     /// Recognise text in copied images so they can be searched.
     pub ocr_enabled: bool,
+    /// Replace typed snippet abbreviations in any app (Windows). Off by
+    /// default: it needs a system-wide keyboard hook.
+    pub expander_enabled: bool,
+    /// OpenAI-compatible endpoint and model for AI actions; blank = off.
+    /// The API key is kept in the OS keychain, not here.
+    pub ai_base_url: String,
+    pub ai_model: String,
+    /// Folder encrypted backups are written to; `None` = backups off.
+    pub backup_dir: Option<String>,
+    /// Back up automatically every this many hours; `None` = only on demand.
+    pub backup_interval_hours: Option<u32>,
 }
 
 impl Default for Config {
@@ -39,6 +50,11 @@ impl Default for Config {
             retention_days: None,
             sensitive_ttl_minutes: None,
             ocr_enabled: true,
+            expander_enabled: false,
+            ai_base_url: String::new(),
+            ai_model: String::new(),
+            backup_dir: None,
+            backup_interval_hours: None,
         }
     }
 }

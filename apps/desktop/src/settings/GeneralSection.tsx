@@ -20,6 +20,8 @@ export function GeneralSection({
   onLang,
   hotkey,
   onHotkey,
+  expander,
+  onExpander,
   flash,
 }: {
   tr: Tr;
@@ -28,6 +30,8 @@ export function GeneralSection({
   onLang: (l: Lang) => void;
   hotkey: string;
   onHotkey: (accel: string) => void;
+  expander: boolean;
+  onExpander: (on: boolean) => void;
   flash: (m: string) => void;
 }) {
   const [autostart, setAutostart] = useState(false);
@@ -80,6 +84,10 @@ export function GeneralSection({
         </SettingRow>
         <SwitchRow title={tr("launch_login")} checked={autostart} onChange={changeAutostart} />
         <SwitchRow title={tr("pause_capture")} description={tr("pause_capture_desc")} checked={paused} onChange={changePaused} />
+        {/* The keyboard hook it needs exists only on Windows so far. */}
+        {os === "windows" && (
+          <SwitchRow title={tr("expander")} description={tr("expander_desc")} checked={expander} onChange={onExpander} />
+        )}
         <SettingRow title={tr("app_lock")} description={tr("app_lock_desc")}>
           {pinSet && (
             <Button variant="ghost" size="sm" onClick={() => savePin("")}>

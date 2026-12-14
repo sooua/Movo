@@ -17,6 +17,7 @@ interface SeedItem {
   updated_at: number;
   ocr_text: string | null;
   label: string;
+  abbrev: string;
 }
 
 function item(partial: Partial<SeedItem> & Pick<SeedItem, "id" | "preview_text">): SeedItem {
@@ -36,6 +37,7 @@ function item(partial: Partial<SeedItem> & Pick<SeedItem, "id" | "preview_text">
     updated_at: now,
     ocr_text: null,
     label: "",
+    abbrev: "",
     ...partial,
   };
 }
@@ -416,6 +418,145 @@ test("narrow window keeps paste reachable and reduced motion removes transitions
   expect(duration).toBe("0s");
 });
 
+async function readDb(page: Page) {
+  return page.evaluate(() => JSON.parse(localStorage.getItem("movo-e2e-db") ?? "{}"));
+}
+
+async function openSettingsSection(page: Page, name: string) {
+  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", { name, exact: true }).click();
+}
+
+test("a snippet abbreviation is saved and a duplicate is explained next to the field", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByTestId("new-snippet").click();
+  const dialog = page.getByRole("dialog", { name: "新建片段" });
+  await dialog.getByRole("textbox", { name: "片段" }).fill("12 Main St");
+  await dialog.getByRole("textbox", { name: "缩写" }).fill(";addr");
+  await dialog.getByRole("button", { name: "保存" }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole("option", { name: /12 Main St/ }).click();
+  await expect(page.getByLabel("缩写 ;addr")).toBeVisible();
+
+  // Another item can't take the same abbreviation; the dialog stays open to fix it.
+  await page.getByRole("option", { name: /deploy checklist/ }).click();
+  // Wait for the previous item's panel to finish fading out.
+  await expect(page.getByTestId("set-group")).toHaveCount(1);
+  await page.getByRole("button", { name: "分组和缩写" }).click();
+  const meta = page.getByRole("dialog", { name: "分组和缩写" });
+  const abbrev = meta.getByRole("textbox", { name: "缩写" });
+  await abbrev.fill(";addr");
+  await meta.getByRole("button", { name: "保存" }).click();
+  await expect(abbrev).toHaveAccessibleDescription(/这个缩写已被其他条目使用/);
+  await abbrev.fill(";deploy");
+  await meta.getByRole("button", { name: "保存" }).click();
+  await expect(meta).toHaveCount(0);
+  await expect(page.getByLabel("缩写 ;deploy")).toBeVisible();
+  const db = await readDb(page);
+  expect(db.items.find((it: { id: string }) => it.id === "pin").abbrev).toBe(";deploy");
+});
+
+test("AI shows up once set up, skips sensitive items, and opens its result for editing", async ({ page }) => {
+  await openHistory(page, [
+    ...history(),
+    item({ id: "secret", preview_text: "sk-live-123456", is_sensitive: true, secret_kind: "key" }),
+  ]);
+  await page.getByRole("option", { name: /middle note/ }).click();
+  await expect(page.getByTestId("ai")).toHaveCount(0);
+
+  await openSettingsSection(page, "AI");
+  const url = page.getByRole("textbox", { name: "接口地址" });
+  await url.fill("http://api.example.com/v1");
+  await expect(url).toHaveAccessibleDescription(/请使用 https 地址/);
+  await url.fill("https://api.example.com/v1");
+  await page.getByRole("textbox", { name: "模型" }).fill("test-model");
+  await page.getByRole("button", { name: "完成" }).click();
+  expect((await readDb(page)).config).toMatchObject({ ai_base_url: "https://api.example.com/v1", ai_model: "test-model" });
+
+  await page.getByRole("option", { name: /sk-live/ }).click();
+  await expect(page.getByTestId("ai")).toHaveCount(0);
+
+  await page.getByRole("option", { name: /middle note/ }).click();
+  await page.evaluate(() => {
+    window.__movoE2E.failNextAi = "HTTP 401: bad key";
+  });
+  await page.getByTestId("ai").click();
+  const dialog = page.getByRole("dialog", { name: "AI 处理" });
+  await dialog.getByRole("button", { name: "开始" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("AI 请求失败：HTTP 401: bad key");
+
+  await page.evaluate(() => {
+    window.__movoE2E.aiReply = "short summary";
+  });
+  await dialog.getByRole("button", { name: "翻译" }).click();
+  await dialog.getByRole("button", { name: "开始" }).click();
+  await expect(page.getByTestId("edit-text")).toHaveValue("short summary");
+  const calls = await page.evaluate(() => window.__movoE2E.aiCalls);
+  expect(calls[calls.length - 1]).toMatchObject({ id: "mid", action: "translate" });
+});
+
+test("a backup needs a folder and a password, and restores elsewhere with that password", async ({ page }) => {
+  await openHistory(page, history());
+  await openSettingsSection(page, "备份");
+  await page.getByRole("button", { name: "立即备份" }).click();
+  await expect(page.getByRole("status")).toContainText("请先选择备份文件夹");
+
+  await page.evaluate(() => {
+    window.__movoE2E.dialogResult = "D:/Backups";
+  });
+  await page.getByRole("button", { name: "选择…" }).click();
+  await expect(page.getByText("D:/Backups")).toBeVisible();
+
+  await page.getByRole("button", { name: "设置口令" }).click();
+  const pw = page.getByRole("dialog").getByLabel("备份口令");
+  await pw.fill("short");
+  await page.getByRole("dialog").getByRole("button", { name: "保存" }).click();
+  await expect(page.getByRole("dialog").getByRole("alert")).toContainText("至少 8 个字符");
+  await pw.fill("long password");
+  await page.getByRole("dialog").getByRole("button", { name: "保存" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText("已设置")).toBeVisible();
+
+  await page.getByRole("button", { name: "立即备份" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "已备份" })).toBeVisible();
+  await expect(page.getByText(/上次备份/)).toBeVisible();
+
+  // Another machine: empty history and no saved password.
+  await page.evaluate(() => {
+    const db = JSON.parse(localStorage.getItem("movo-e2e-db") ?? "{}");
+    db.items = [];
+    db.backupPassword = "";
+    localStorage.setItem("movo-e2e-db", JSON.stringify(db));
+  });
+  await page.reload();
+  await expect(page.getByRole("option")).toHaveCount(0);
+  await openSettingsSection(page, "备份");
+  await page.evaluate(() => {
+    window.__movoE2E.dialogResult = "D:/Backups/movo-backup-1.movobak";
+  });
+  await page.getByRole("button", { name: "恢复…" }).click();
+  const ask = page.getByRole("dialog", { name: "输入这个备份的口令" });
+  await ask.getByLabel("备份口令").fill("wrong password");
+  await ask.getByRole("button", { name: "恢复" }).click();
+  await expect(ask.getByRole("alert")).toContainText("口令错误或文件已损坏");
+  await ask.getByLabel("备份口令").fill("long password");
+  await ask.getByRole("button", { name: "恢复" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "已恢复 6 条" })).toBeVisible();
+  await page.getByRole("button", { name: "完成" }).click();
+  await expect(page.getByRole("option", { name: /deploy checklist/ })).toBeVisible();
+});
+
+test("the text expander switch is offered on Windows and saved", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByRole("button", { name: "设置" }).click();
+  await expect(page.getByRole("switch", { name: "文本扩展" })).toHaveCount(0);
+  await page.evaluate(() => localStorage.setItem("movo-e2e-os", "windows"));
+  await page.reload();
+  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("switch", { name: "文本扩展" }).click();
+  await expect.poll(async () => (await readDb(page)).config.expander_enabled).toBe(true);
+});
+
 declare global {
   interface Window {
     __movoE2E: {
@@ -429,6 +570,10 @@ declare global {
       copies: string[];
       texts: string[];
       queued: string[];
+      aiCalls: { id: string; action: string; prompt: string | null }[];
+      aiReply: string | null;
+      failNextAi: string | null;
+      dialogResult: string | null;
       hides: number;
       hideOverlay: () => void;
       showOverlay: () => void;

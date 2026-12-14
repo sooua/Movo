@@ -15,6 +15,8 @@ export interface Item {
   updated_at: number;
   ocr_text: string | null;
   label: string;
+  /** Text-expander abbreviation; "" when unset. */
+  abbrev: string;
 }
 
 export type Filter = "all" | "text" | "url" | "image" | "files" | "favorite" | "key" | "password";
@@ -26,6 +28,11 @@ export interface Config {
   retention_days: number | null;
   sensitive_ttl_minutes: number | null;
   ocr_enabled: boolean;
+  expander_enabled: boolean;
+  ai_base_url: string;
+  ai_model: string;
+  backup_dir: string | null;
+  backup_interval_hours: number | null;
 }
 
 export interface DeviceRow {
