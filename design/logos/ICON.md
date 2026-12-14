@@ -1,26 +1,32 @@
 # Movo — brand mark & icons
 
 Concept **3 — Stacked cards**: two offset rounded cards (copy / stack motif), in
-the app's terracotta palette.
+the app's neutral palette, matching the in-app mark (`MovoMark`, which takes
+its colours from the theme's `--foreground`).
 
 ## Files
 
 | File | Use |
 |---|---|
-| `movo-mark.svg` | Primary mark, for **light** backgrounds (terracotta on parchment/white). |
+| `movo-mark.svg` | Primary mark, for **light** backgrounds (near-black on white). |
 | `movo-mark-dark.svg` | Same mark tuned for **dark** backgrounds/sections. |
-| `app-icon-1024.png` (in `../`) | 1024×1024 master, source for the native app icons. |
+| `app-icon.svg` / `app-icon-1024.png` (in `../`) | App icon source and its 1024×1024 render, used to generate the native icons. |
 | `1-monogram.png` … `8-bars.png` | The 8 original concepts (reference only). |
 
 ## Palette
 
 | Token | Hex | Role |
 |---|---|---|
-| accent | `#c96442` | Front card (light mark), brand primary |
-| accent-dark | `#d97757` | Front card (dark mark) |
-| back-light | `#e7b8a8` | Back card on light |
-| back-dark | `#e6c3b4` | Back card on dark |
-| parchment | `#f5f4ed` | App-icon background |
+| front-light | `#0b0b0b` | Front card on light (`--foreground`, oklch 15%) |
+| back-light | `#acacac` | Back card on light (foreground at 32%) |
+| front-dark | `#f2f2f2` | Front card on dark (dark `--foreground`, oklch 96%) |
+| back-dark | `#5b5b5b` | Back card on dark (foreground at 32%) |
+| tile | `#141414` | App-icon background (dark `--background`, oklch 19%) |
+| edge | `#333333` | App-icon hairline edge, so the tile reads on dark taskbars |
+
+The app icon uses the dark mark on the dark tile: it has the most contrast at
+16–32 px. The front card carries a tile-coloured outline, as in the app, so
+the two cards stay apart.
 
 ## Native app icons
 
