@@ -1055,3 +1055,23 @@ textarea,
 .toastAction {
   margin: -4px -8px -4px 0;
 }
+
+/* A setting's title with its state next to it (key saved, password set) */
+.titleWithBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Error under a field the component itself doesn't report */
+.fieldError {
+  margin: -4px 0 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+/* A field with its own buttons fills a stacked row, like a lone field does */
+.row.stack .ctl > .chipAdd {
+  flex: 1;
+  padding: 0;
+}

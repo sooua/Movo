@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { Braces, Copy, CornerDownLeft, ExternalLink, Files, Lock, Mail, Pencil, Pin, Star, Tag, Trash2, Type } from "lucide-react";
+import { Braces, Copy, CornerDownLeft, ExternalLink, Files, Lock, Mail, Pencil, Pin, Sparkles, Star, Tag, Trash2, Type } from "lucide-react";
 import Badge from "../components/arc/badge/badge";
 import { Button } from "../components/arc/button/button";
 import { Kbd } from "../components/arc/kbd/kbd";
@@ -25,6 +25,8 @@ export interface ItemActions {
   del: (id: string) => void;
   copyText: (text: string) => void;
   open: (url: string) => void;
+  /** Run an AI action; absent while AI isn't set up. */
+  ai?: (it: Item) => void;
 }
 
 const icon = { size: 15, strokeWidth: 1.75, "aria-hidden": true } as const;
@@ -52,6 +54,11 @@ function ItemDetail({ item, tr, actions, pasteBusy, platform }: DetailProps & { 
         {item.label && (
           <Badge size="sm" outline icon={<Tag size={11} aria-hidden="true" />}>
             {item.label}
+          </Badge>
+        )}
+        {item.abbrev && (
+          <Badge size="sm" outline aria-label={`${tr("abbrev")} ${item.abbrev}`}>
+            {item.abbrev}
           </Badge>
         )}
         {item.is_sensitive && (
@@ -160,6 +167,12 @@ function ItemDetail({ item, tr, actions, pasteBusy, platform }: DetailProps & { 
             {tr("edit")}
           </Button>
         )}
+        {actions.ai && !item.is_sensitive && (item.plain_text || item.ocr_text) && (
+          <Button variant="secondary" size="sm" onClick={() => actions.ai?.(item)} data-testid="ai">
+            <Sparkles {...icon} />
+            {tr("ai")}
+          </Button>
+        )}
         <span className="spacer" />
         <IconButton label={tr(item.is_favorite ? "unfavorite" : "favorite")} side="top" aria-pressed={item.is_favorite} onClick={() => actions.star(item.id)}>
           <Star {...icon} fill={item.is_favorite ? "currentColor" : "none"} />
@@ -167,7 +180,7 @@ function ItemDetail({ item, tr, actions, pasteBusy, platform }: DetailProps & { 
         <IconButton label={tr(item.is_pinned ? "unpin" : "pin")} side="top" aria-pressed={item.is_pinned} onClick={() => actions.pin(item.id)}>
           <Pin {...icon} fill={item.is_pinned ? "currentColor" : "none"} />
         </IconButton>
-        <IconButton label={tr("group")} side="top" onClick={() => actions.group(item)} data-testid="set-group">
+        <IconButton label={tr("group_title")} side="top" onClick={() => actions.group(item)} data-testid="set-group">
           <Tag {...icon} />
         </IconButton>
         <IconButton label={tr("delete")} side="top" className="dangerIcon" onClick={() => actions.del(item.id)} data-testid="delete">

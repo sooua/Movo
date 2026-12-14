@@ -1,7 +1,10 @@
 //! Tauri shell: wires the clipboard watcher to the store and exposes history
 //! commands to the React overlay.
 
+mod ai;
+mod backup;
 mod config;
+mod expander;
 mod pairing;
 
 use std::{
@@ -422,12 +425,24 @@ fn toggle_pin(id: String, store: State<Arc<Store>>, trigger: State<SyncTrigger>)
 fn add_snippet(
     text: String,
     label: Option<String>,
+    abbrev: Option<String>,
     store: State<Arc<Store>>,
     trigger: State<SyncTrigger>,
 ) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("empty snippet".into());
+    }
+    // Check the abbreviation first, so a clash doesn't leave the snippet half-saved.
+    let abbrev = abbrev.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    if let Some(a) = &abbrev {
+        if a.chars().count() > expander::MAX_ABBREV {
+            return Err("abbrev_invalid".into());
+        }
+        let taken = store.abbreviations().map_err(|e| e.to_string())?;
+        if taken.iter().any(|(t, _)| t == a) {
+            return Err("abbrev_taken".into());
+        }
     }
     let item = ClipItem::from_text(text).ok_or("empty snippet")?;
     let rec = store
@@ -440,8 +455,140 @@ fn add_snippet(
     if let Some(label) = label {
         store.set_label(&rec.id, &label).map_err(|e| e.to_string())?;
     }
+    if let Some(abbrev) = abbrev {
+        store.set_abbrev(&rec.id, &abbrev).map_err(abbrev_error)?;
+    }
     trigger.0.notify_one();
     Ok(())
+}
+
+/// Store errors for abbreviations, as codes the UI can explain.
+fn abbrev_error(e: anyhow::Error) -> String {
+    if e.to_string().contains("already in use") {
+        "abbrev_taken".into()
+    } else {
+        "abbrev_invalid".into()
+    }
+}
+
+/// Set a snippet's text-expander abbreviation; blank clears it.
+#[tauri::command]
+fn set_abbrev(
+    id: String,
+    abbrev: String,
+    store: State<Arc<Store>>,
+    trigger: State<SyncTrigger>,
+) -> Result<(), String> {
+    store.set_abbrev(&id, &abbrev).map_err(abbrev_error)?;
+    trigger.0.notify_one();
+    Ok(())
+}
+
+/// Whether an AI API key is saved (the key itself never leaves the backend).
+#[tauri::command]
+fn ai_key_set() -> bool {
+    ai::key_is_set()
+}
+
+/// Save the AI API key in the OS keychain; blank removes it.
+#[tauri::command]
+fn set_ai_key(key: String) -> Result<(), String> {
+    ai::set_key(&key)
+}
+
+/// Run an AI action on an item and return the result text. Sensitive items
+/// are refused before anything is sent.
+#[tauri::command]
+async fn ai_run(
+    id: String,
+    action: String,
+    prompt: Option<String>,
+    lang: String,
+    store: State<'_, Arc<Store>>,
+    settings: State<'_, Arc<Settings>>,
+) -> Result<String, String> {
+    let rec = store.get(&id).map_err(|e| e.to_string())?.ok_or("item not found")?;
+    if rec.is_sensitive {
+        return Err(ai::ERR_SENSITIVE.into());
+    }
+    let text = rec
+        .plain_text
+        .or(rec.ocr_text)
+        .filter(|t| !t.trim().is_empty())
+        .ok_or(ai::ERR_NO_TEXT)?;
+    let instruction = ai::instruction(&action, prompt.as_deref(), &lang)?;
+    let cfg = settings.get();
+    ai::complete(&cfg.ai_base_url, &cfg.ai_model, &instruction, &text).await
+}
+
+#[derive(serde::Serialize)]
+struct BackupStatus {
+    password_set: bool,
+    last_ms: Option<i64>,
+    last_error: Option<String>,
+}
+
+/// What Settings shows about backups.
+#[tauri::command]
+fn backup_status(store: State<Arc<Store>>) -> BackupStatus {
+    let meta = |k: &str| store.meta_get(k).ok().flatten().filter(|v| !v.is_empty());
+    BackupStatus {
+        password_set: backup::password().is_some(),
+        last_ms: meta("backup_last").and_then(|v| v.parse().ok()),
+        last_error: meta("backup_error"),
+    }
+}
+
+#[tauri::command]
+fn set_backup_password(password: String) -> Result<(), String> {
+    backup::set_password(&password)
+}
+
+/// Write a backup now with the saved folder and password; records the outcome
+/// for [`backup_status`].
+fn run_backup(store: &Store, settings: &Settings) -> Result<String, String> {
+    let result = (|| {
+        let dir = settings.get().backup_dir.ok_or(backup::ERR_NO_DIR)?;
+        let password = backup::password().ok_or(backup::ERR_NO_PASSWORD)?;
+        backup::write(store, &dir, &password, now_ms())
+    })();
+    match &result {
+        Ok(_) => {
+            let _ = store.meta_set("backup_last", &now_ms().to_string());
+            let _ = store.meta_set("backup_error", "");
+        }
+        Err(e) => {
+            let _ = store.meta_set("backup_error", e);
+        }
+    }
+    result.map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn backup_now(store: State<Arc<Store>>, settings: State<Arc<Settings>>) -> Result<String, String> {
+    run_backup(&store, &settings)
+}
+
+/// Merge a backup file into history. Uses `password` when given (a backup
+/// from another machine), else the saved one. Returns items added or updated.
+#[tauri::command]
+fn restore_backup(
+    path: String,
+    password: Option<String>,
+    store: State<Arc<Store>>,
+    trigger: State<SyncTrigger>,
+    app: tauri::AppHandle,
+) -> Result<usize, String> {
+    let password = password
+        .filter(|p| !p.is_empty())
+        .or_else(backup::password)
+        .ok_or(backup::ERR_NO_PASSWORD)?;
+    let changed = backup::restore(&store, &path, &password)?;
+    if changed > 0 {
+        trigger.0.notify_one();
+        let _ = app.emit("clip-added", ());
+    }
+    Ok(changed)
 }
 
 /// Whether an app-lock PIN is configured (a non-empty verifier in `sync_meta`).
@@ -509,9 +656,11 @@ fn set_config(
     config: Config,
     settings: State<Arc<Settings>>,
     store: State<Arc<Store>>,
+    expander: State<expander::Expander>,
 ) -> Result<usize, String> {
     let max_items = config.max_items;
     let retention_days = config.retention_days;
+    expander.set_enabled(config.expander_enabled);
     settings.set(config).map_err(|e| e.to_string())?;
     store
         .prune(max_items, retention_days)
@@ -790,6 +939,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_drag::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -890,6 +1040,34 @@ pub fn run() {
             let store = Arc::new(Store::open(dir.join("history.db"))?);
             app.manage(store.clone());
             app.manage(PasteQueue(Mutex::new(VecDeque::new())));
+
+            // Text expander: installs its keyboard hook only while switched on.
+            let expander = expander::Expander::new(expander::Context {
+                store: store.clone(),
+                settings: settings.clone(),
+            });
+            expander.set_enabled(settings.get().expander_enabled);
+            app.manage(expander);
+
+            // Scheduled backups: check every 10 minutes whether one is due.
+            {
+                let (store, settings) = (store.clone(), settings.clone());
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(600));
+                    let Some(hours) = settings.get().backup_interval_hours else { continue };
+                    let last: i64 = store
+                        .meta_get("backup_last")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if now_ms() - last >= i64::from(hours) * 3_600_000 {
+                        if let Err(e) = run_backup(&store, &settings) {
+                            eprintln!("[movo] scheduled backup failed: {e}");
+                        }
+                    }
+                });
+            }
 
             // Drag-out copies from the last session are no longer in use.
             if let Ok(d) = drag_dir(app.handle()) {
@@ -1108,6 +1286,14 @@ pub fn run() {
             pairing::pairing_start,
             pairing::pairing_join,
             pairing::remove_device,
+            set_abbrev,
+            ai_key_set,
+            set_ai_key,
+            ai_run,
+            backup_status,
+            set_backup_password,
+            backup_now,
+            restore_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Movo");

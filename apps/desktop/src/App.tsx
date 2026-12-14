@@ -7,6 +7,7 @@ import { Alert } from "./components/arc/alert/alert";
 import { Button } from "./components/arc/button/button";
 import { Kbd } from "./components/arc/kbd/kbd";
 import { motionTokens } from "./components/arc/motion-tokens";
+import { AiDialog } from "./history/AiDialog";
 import type { ItemActions } from "./history/Detail";
 import { EditDialog } from "./history/EditDialog";
 import { HistoryView, type MultiActions, type Phase } from "./history/HistoryView";
@@ -15,7 +16,7 @@ import { SnippetDialog } from "./history/SnippetDialog";
 import { fill, Lang, loadLang, saveLang, t, type Key } from "./i18n";
 import { appName, expandVariables, hasVariables, isSnippet, mergedText } from "./lib/smart";
 import { applyTheme, loadTheme, saveTheme, type Theme } from "./lib/theme";
-import type { DeviceRow, Filter, Item } from "./lib/types";
+import type { Config, DeviceRow, Filter, Item } from "./lib/types";
 import { PinGate } from "./lock/PinGate";
 import { Settings } from "./settings/Settings";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
@@ -52,6 +53,9 @@ export function App() {
   const [labelItem, setLabelItem] = useState<Item | null>(null);
   const [confirmMany, setConfirmMany] = useState(false);
   const [queueLeft, setQueueLeft] = useState(0);
+  const [aiItem, setAiItem] = useState<Item | null>(null);
+  // AI actions show only once an endpoint and model are set up.
+  const [aiReady, setAiReady] = useState(false);
   // Row a Shift-click range starts from (the last plain or Ctrl click).
   const anchorRef = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -116,11 +120,17 @@ export function App() {
     };
   }, [query, tick]);
 
+  const refreshAi = () =>
+    invoke<Config>("get_config")
+      .then((c) => setAiReady(!!c.ai_base_url?.trim() && !!c.ai_model?.trim()))
+      .catch(() => {});
+
   const refreshDevices = () =>
     invoke<DeviceRow[]>("list_devices").then((d) => setDeviceCount(d.length)).catch(() => {});
 
   useEffect(() => {
     refreshDevices();
+    refreshAi();
     invoke<boolean>("get_paused").then(setPaused).catch(() => {});
     invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
     invoke<string>("platform").then(setOs).catch(() => {});
@@ -336,14 +346,25 @@ export function App() {
       flash(tr("action_failed"));
     }
   }
-  async function saveSnippet(text: string, label = "") {
+  async function saveSnippet(text: string, label = "", abbrev = "") {
     try {
-      await invoke("add_snippet", { text, label: label || null });
+      await invoke("add_snippet", { text, label: label || null, abbrev: abbrev || null });
       setTick((n) => n + 1);
-    } catch {
+    } catch (e) {
+      const code = String(e);
+      // The dialog explains abbreviation problems next to the field.
+      if (code === "abbrev_taken" || code === "abbrev_invalid") throw code;
       flash(tr("snippet_failed"));
       throw new Error("snippet not saved");
     }
+  }
+  async function saveMeta(it: Item, label: string, abbrev: string) {
+    if (abbrev !== it.abbrev) {
+      // Rejects with the code the dialog shows; nothing else is saved then.
+      await invoke("set_abbrev", { id: it.id, abbrev });
+    }
+    if (label !== it.label) await mutate("set_label", { id: it.id, label });
+    else setTick((n) => n + 1);
   }
   async function openUrl(url: string) {
     try {
@@ -381,6 +402,7 @@ export function App() {
     del: (id) => void del(id),
     copyText: (text) => void copyText(text),
     open: (url) => void openUrl(url),
+    ai: aiReady ? (it) => setAiItem(it) : undefined,
   };
 
   const multi: MultiActions = {
@@ -410,6 +432,7 @@ export function App() {
       return; // Settings already said what went wrong; stay so it can be fixed.
     }
     setShowSettings(false);
+    refreshAi();
   }
 
   function toggleTheme() {
@@ -631,11 +654,12 @@ export function App() {
       />
       <LabelDialog
         tr={tr}
-        label={labelItem ? labelItem.label : null}
+        meta={labelItem}
         groups={groups}
         onClose={() => setLabelItem(null)}
-        onSave={(label) => (labelItem ? mutate("set_label", { id: labelItem.id, label }) : Promise.resolve())}
+        onSave={({ label, abbrev }) => (labelItem ? saveMeta(labelItem, label, abbrev) : Promise.resolve())}
       />
+      <AiDialog tr={tr} lang={lang} item={aiItem} onClose={() => setAiItem(null)} onResult={setEditText} />
       <ConfirmDialog
         open={confirmMany}
         onOpenChange={setConfirmMany}

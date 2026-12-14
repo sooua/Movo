@@ -21,6 +21,7 @@ export interface Item {
   updated_at: number;
   ocr_text?: string | null;
   label?: string;
+  abbrev?: string;
   deleted?: boolean;
 }
 
@@ -31,6 +32,18 @@ interface Config {
   retention_days: number | null;
   sensitive_ttl_minutes?: number | null;
   ocr_enabled?: boolean;
+  expander_enabled?: boolean;
+  ai_base_url?: string;
+  ai_model?: string;
+  backup_dir?: string | null;
+  backup_interval_hours?: number | null;
+}
+
+/** A backup "file": what was saved and the password it was sealed with. */
+interface BackupFile {
+  path: string;
+  password: string;
+  items: Item[];
 }
 
 interface DeviceRow {
@@ -48,6 +61,10 @@ interface DB {
   autostart: boolean;
   devices: DeviceRow[];
   activeHotkey: string;
+  aiKey: string;
+  backupPassword: string;
+  backups: BackupFile[];
+  backupLast: number | null;
 }
 
 const KEY = "movo-e2e-db";
@@ -61,6 +78,10 @@ function blank(): DB {
     autostart: false,
     devices: [],
     activeHotkey: "CommandOrControl+Alt+H",
+    aiKey: "",
+    backupPassword: "",
+    backups: [],
+    backupLast: null,
   };
 }
 
@@ -82,7 +103,7 @@ function save() {
 
 let overlayHidden = false;
 
-const e2e = {
+export const e2e = {
   pastes: [] as string[],
   copies: [] as string[],
   /** Text pasted or copied directly (edited text, merges, snippet variables). */
@@ -95,6 +116,12 @@ const e2e = {
   pasteDelayMs: 0,
   searchDelayMs: 0,
   failNextHotkey: false,
+  /** AI requests made, and the reply (or error code) the next one gets. */
+  aiCalls: [] as { id: string; action: string; prompt: string | null }[],
+  aiReply: null as string | null,
+  failNextAi: null as string | null,
+  /** What the next native open-file/folder dialog returns (null = cancelled). */
+  dialogResult: null as string | null,
   hideOverlay() {
     overlayHidden = true;
     e2e.hides += 1;
@@ -115,7 +142,7 @@ declare global {
 window.__movoE2E = e2e;
 
 function publicItem(it: Item): Item {
-  const copy = { ocr_text: null, label: "", ...it };
+  const copy = { ocr_text: null, label: "", abbrev: "", ...it };
   delete copy.deleted;
   return copy;
 }
@@ -165,6 +192,14 @@ function prune(): number {
     db.items = db.items.filter((it) => !drop.has(it.id));
   }
   return before - db.items.length;
+}
+
+/** Mirrors Store::set_abbrev: one word, at most 32 characters, unique among live items. */
+function checkAbbrev(raw: string, id: string | null): string {
+  const abbrev = raw.trim();
+  if (/\s/.test(abbrev) || [...abbrev].length > 32) throw "abbrev_invalid";
+  if (abbrev && activeItems().some((it) => it.abbrev === abbrev && it.id !== id)) throw "abbrev_taken";
+  return abbrev;
 }
 
 function pinOk(pin: string): boolean {
@@ -289,9 +324,72 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     case "drag_payload":
       throw new Error("drag is native only");
+    case "set_abbrev": {
+      const it = activeItems().find((row) => row.id === args.id);
+      if (!it) throw new Error("missing item");
+      it.abbrev = checkAbbrev(String(args.abbrev ?? ""), it.id);
+      save();
+      return null;
+    }
+    case "ai_key_set":
+      return db.aiKey !== "";
+    case "set_ai_key":
+      db.aiKey = String(args.key ?? "").trim();
+      save();
+      return null;
+    case "ai_run": {
+      const it = activeItems().find((row) => row.id === args.id);
+      if (!it) throw new Error("item not found");
+      e2e.aiCalls.push({ id: it.id, action: String(args.action), prompt: (args.prompt as string | null) ?? null });
+      if (it.is_sensitive) throw "ai_sensitive";
+      if (!db.config.ai_base_url || !db.config.ai_model) throw "ai_not_configured";
+      if (e2e.failNextAi) {
+        const code = e2e.failNextAi;
+        e2e.failNextAi = null;
+        throw code;
+      }
+      return e2e.aiReply ?? `${args.action}: ${it.plain_text ?? it.ocr_text ?? ""}`;
+    }
+    case "backup_status":
+      return { password_set: db.backupPassword !== "", last_ms: db.backupLast, last_error: null };
+    case "set_backup_password": {
+      const password = String(args.password ?? "");
+      if ([...password].length < 8) throw "password too short";
+      db.backupPassword = password;
+      save();
+      return null;
+    }
+    case "backup_now": {
+      if (!db.config.backup_dir) throw "backup_no_dir";
+      if (!db.backupPassword) throw "backup_no_password";
+      const path = `${db.config.backup_dir}/movo-backup-${db.backups.length + 1}.movobak`;
+      const items = activeItems().filter((it) => !it.is_sensitive).map((it) => ({ ...it }));
+      db.backups.push({ path, password: db.backupPassword, items });
+      db.backupLast = Date.now();
+      save();
+      return path;
+    }
+    case "restore_backup": {
+      const file = db.backups.find((b) => b.path === args.path);
+      if (!file) throw new Error("no such file");
+      const password = (args.password as string | null) || db.backupPassword;
+      if (!password) throw "backup_no_password";
+      if (password !== file.password) throw "backup_wrong_password";
+      // A merge: items already here (live or deleted) are left alone.
+      let added = 0;
+      for (const it of file.items) {
+        if (db.items.some((row) => row.id === it.id)) continue;
+        db.items.push({ ...it });
+        added += 1;
+      }
+      save();
+      if (added) emit("clip-added");
+      return added;
+    }
     case "add_snippet": {
       const text = String(args.text ?? "").trim();
       if (!text) throw new Error("empty snippet");
+      const abbrev = checkAbbrev(String(args.abbrev ?? ""), null);
       const existing = activeItems().find((it) => (it.plain_text ?? it.preview_text) === text);
       if (existing) {
         existing.is_pinned = true;
@@ -314,6 +412,7 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
           created_at: now,
           updated_at: now,
           label: String(args.label ?? "").trim(),
+          abbrev,
         });
       }
       save();
@@ -343,6 +442,11 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
         retention_days: toLimit(config.retention_days),
         sensitive_ttl_minutes: toLimit(config.sensitive_ttl_minutes),
         ocr_enabled: config.ocr_enabled ?? true,
+        expander_enabled: config.expander_enabled ?? false,
+        ai_base_url: config.ai_base_url ?? "",
+        ai_model: config.ai_model ?? "",
+        backup_dir: config.backup_dir ?? null,
+        backup_interval_hours: toLimit(config.backup_interval_hours),
       };
       const removed = prune();
       save();
@@ -380,7 +484,8 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       save();
       return null;
     case "platform":
-      return "linux";
+      // A test can pretend to be another OS (Windows-only settings).
+      return localStorage.getItem("movo-e2e-os") ?? "linux";
     case "db_size":
       return 4096;
     case "clear_history": {

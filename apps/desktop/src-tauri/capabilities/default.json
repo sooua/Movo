@@ -9,6 +9,7 @@
     "core:window:allow-minimize",
     "updater:default",
     "process:default",
-    "drag:default"
+    "drag:default",
+    "dialog:allow-open"
   ]
 }

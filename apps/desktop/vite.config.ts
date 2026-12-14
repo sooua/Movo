@@ -18,6 +18,7 @@ export default defineConfig(({ mode }) => ({
             { find: "@tauri-apps/plugin-updater", replacement: path.resolve(__dirname, "src/e2e/tauriUpdater.ts") },
             { find: "@tauri-apps/plugin-process", replacement: path.resolve(__dirname, "src/e2e/tauriProcess.ts") },
             { find: "@crabnebula/tauri-plugin-drag", replacement: path.resolve(__dirname, "src/e2e/tauriDrag.ts") },
+            { find: "@tauri-apps/plugin-dialog", replacement: path.resolve(__dirname, "src/e2e/tauriDialog.ts") },
           ],
         }
       : undefined,

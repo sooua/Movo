@@ -49,6 +49,8 @@ pub struct Record {
     pub ocr_text: Option<String>,
     /// User label / group (snippet groups); "" when unset.
     pub label: String,
+    /// Text-expander abbreviation (e.g. ";addr"); "" when unset.
+    pub abbrev: String,
 }
 
 /// A paired device on the allowlist (phase 5). `recipient` is the device's age
@@ -90,6 +92,8 @@ pub struct SyncRow {
     pub ocr_text: Option<String>,
     #[serde(default)]
     pub label: String,
+    #[serde(default)]
+    pub abbrev: String,
 }
 
 pub struct Store {
@@ -225,6 +229,23 @@ impl Store {
             .query_map(params![match_query, limit], row_to_record)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// One live item by id.
+    pub fn get(&self, id: &str) -> Result<Option<Record>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let rec = conn
+            .query_row(
+                &format!(
+                    "SELECT {RECORD_COLS} \
+                     FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
+                     WHERE i.id = ?1 AND i.is_deleted = 0"
+                ),
+                params![id],
+                row_to_record,
+            )
+            .optional()?;
+        Ok(rec)
     }
 
     /// Most-recent-first history, favorites floated to the top.
@@ -379,6 +400,48 @@ impl Store {
         Ok(())
     }
 
+    /// Set an item's text-expander abbreviation. Blank clears it. Fails when
+    /// another live item already uses the same abbreviation, so typing it
+    /// always means one thing.
+    pub fn set_abbrev(&self, id: &str, abbrev: &str) -> Result<()> {
+        let abbrev = abbrev.trim();
+        if abbrev.chars().any(char::is_whitespace) || abbrev.chars().count() > 32 {
+            bail!("abbreviation must be one word of at most 32 characters");
+        }
+        let hlc = self.stamp();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if !abbrev.is_empty() {
+            let taken: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM clipboard_items WHERE abbrev = ?1 AND id != ?2 AND is_deleted = 0",
+                    params![abbrev, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if taken.is_some() {
+                bail!("abbreviation already in use");
+            }
+        }
+        conn.execute(
+            "UPDATE clipboard_items SET abbrev = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?1",
+            params![id, abbrev, now_ms(), hlc],
+        )?;
+        Ok(())
+    }
+
+    /// Live items with an abbreviation, as (abbreviation, id).
+    pub fn abbreviations(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT abbrev, id FROM clipboard_items WHERE abbrev != '' AND is_deleted = 0 \
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Soft-delete sensitive items captured before `cutoff_ms` (auto-expiry).
     /// Favorites and pinned items are kept. Tombstones carry a fresh HLC so the
     /// removal reaches peers. Returns the number of items expired.
@@ -505,7 +568,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, c.image_png, \
                     i.source_app, i.is_favorite, i.is_sensitive, i.is_deleted, i.created_at, i.hlc, \
-                    i.secret_kind, i.is_pinned, c.html, c.ocr_text, i.label \
+                    i.secret_kind, i.is_pinned, c.html, c.ocr_text, i.label, i.abbrev \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.hlc > ?1 ORDER BY i.hlc ASC",
         )?;
@@ -530,6 +593,7 @@ impl Store {
                     html: r.get(14)?,
                     ocr_text: r.get(15)?,
                     label: r.get(16)?,
+                    abbrev: r.get(17)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -572,9 +636,9 @@ impl Store {
                 let updated = parse_wall(&row.hlc).unwrap_or(0) as i64;
                 conn.execute(
                     "UPDATE clipboard_items \
-                     SET is_favorite = ?2, is_pinned = ?6, is_deleted = ?3, updated_at = ?4, hlc = ?5, label = ?7 \
+                     SET is_favorite = ?2, is_pinned = ?6, is_deleted = ?3, updated_at = ?4, hlc = ?5, label = ?7, abbrev = ?8 \
                      WHERE id = ?1",
-                    params![row.id, row.is_favorite, row.is_deleted, updated, row.hlc, row.is_pinned, row.label],
+                    params![row.id, row.is_favorite, row.is_deleted, updated, row.hlc, row.is_pinned, row.label, row.abbrev],
                 )?;
                 // OCR text is filled in after capture, so a later stamp may be
                 // the first to carry it.
@@ -592,8 +656,8 @@ impl Store {
                 conn.execute(
                     "INSERT INTO clipboard_items \
                      (id, content_hash, kind, preview_text, source_app, is_favorite, \
-                      is_sensitive, secret_kind, is_deleted, created_at, updated_at, hlc, is_pinned, label) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
+                      is_sensitive, secret_kind, is_deleted, created_at, updated_at, hlc, is_pinned, label, abbrev) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         row.id,
                         row.content_hash,
@@ -608,6 +672,7 @@ impl Store {
                         row.hlc,
                         row.is_pinned,
                         row.label,
+                        row.abbrev,
                     ],
                 )?;
                 conn.execute(
@@ -795,6 +860,11 @@ fn migrate(conn: &Connection) -> Result<String> {
     let _ = conn.execute("ALTER TABLE clipboard_content ADD COLUMN ocr_text TEXT", []);
     let _ = conn.execute(
         "ALTER TABLE clipboard_items ADD COLUMN label TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // Text-expander abbreviation for snippets.
+    let _ = conn.execute(
+        "ALTER TABLE clipboard_items ADD COLUMN abbrev TEXT NOT NULL DEFAULT ''",
         [],
     );
     // devices predating step 5 lack the iroh node id column.
@@ -1056,7 +1126,7 @@ fn fts_query(input: &str) -> Option<String> {
 /// Column list every [`Record`] query selects, in [`row_to_record`] order.
 const RECORD_COLS: &str = "i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
      c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
-     i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL, c.ocr_text, i.label";
+     i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL, c.ocr_text, i.label, i.abbrev";
 
 /// Rebuild an item's search row from its current preview, text and OCR text.
 fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
@@ -1114,6 +1184,7 @@ fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
         has_html: r.get(13)?,
         ocr_text: r.get(14)?,
         label: r.get(15)?,
+        abbrev: r.get(16)?,
     })
 }
 
@@ -1643,6 +1714,31 @@ mod tests {
         let peer = mem();
         peer.merge(&s.changes_since(None).unwrap().pop().unwrap()).unwrap();
         assert_eq!(peer.list(10).unwrap()[0].label, "Work");
+    }
+
+    #[test]
+    fn abbrev_is_unique_and_syncs() {
+        let s = mem();
+        let a = s
+            .insert(&ClipItem::from_text("12 Main St").unwrap(), Some("snippet"), false, "")
+            .unwrap();
+        let b = s
+            .insert(&ClipItem::from_text("hello").unwrap(), Some("snippet"), false, "")
+            .unwrap();
+        s.set_abbrev(&a.id, " ;addr ").unwrap();
+        assert!(s.set_abbrev(&b.id, ";addr").is_err());
+        assert!(s.set_abbrev(&b.id, "two words").is_err());
+        assert_eq!(s.abbreviations().unwrap(), vec![(";addr".to_string(), a.id.clone())]);
+        let peer = mem();
+        for row in s.changes_since(None).unwrap() {
+            peer.merge(&row).unwrap();
+        }
+        assert_eq!(peer.abbreviations().unwrap().len(), 1);
+        assert_eq!(s.get(&a.id).unwrap().unwrap().abbrev, ";addr");
+        // A deleted snippet frees its abbreviation.
+        s.delete(&a.id).unwrap();
+        assert!(s.abbreviations().unwrap().is_empty());
+        s.set_abbrev(&b.id, ";addr").unwrap();
     }
 
     #[test]
