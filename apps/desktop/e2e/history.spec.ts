@@ -15,6 +15,8 @@ interface SeedItem {
   secret_kind: string;
   created_at: number;
   updated_at: number;
+  ocr_text: string | null;
+  label: string;
 }
 
 function item(partial: Partial<SeedItem> & Pick<SeedItem, "id" | "preview_text">): SeedItem {
@@ -32,6 +34,8 @@ function item(partial: Partial<SeedItem> & Pick<SeedItem, "id" | "preview_text">
     secret_kind: "",
     created_at: now,
     updated_at: now,
+    ocr_text: null,
+    label: "",
     ...partial,
   };
 }
@@ -155,7 +159,7 @@ test("a second paste started while the first is in flight is ignored", async ({ 
     window.__movoE2E.pasteDelayMs = 400;
   });
   await page.evaluate(() => {
-    const input = document.querySelector("input.search");
+    const input = document.querySelector('input[data-testid="search"]');
     if (!input) throw new Error("search missing");
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -206,10 +210,10 @@ test("delete can be undone and the clip survives a reload", async ({ page }) => 
 test("clear history keeps favorites and pins", async ({ page }) => {
   await openHistory(page, history());
   await page.getByRole("button", { name: "设置" }).click();
-  await page.getByRole("button", { name: "历史" }).click();
-  const row = page.locator(".set-row", { hasText: "清空历史（保留收藏和置顶）" });
+  await page.getByRole("button", { name: "历史", exact: true }).click();
+  const row = page.locator(".row", { hasText: "保留收藏和置顶" });
   await row.getByRole("button", { name: "清空" }).click();
-  await row.getByRole("button", { name: "再点一次确认" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "清空" }).click();
   await expect(page.getByRole("status")).toContainText("已清除");
   await page.getByRole("button", { name: "完成" }).click();
   await expect(page.getByRole("option", { name: /deploy checklist/ })).toBeVisible();
@@ -224,7 +228,7 @@ test("clear history keeps favorites and pins", async ({ page }) => {
 test("a retention limit is saved when leaving settings and still applied after reload", async ({ page }) => {
   await openHistory(page, history());
   await page.getByRole("button", { name: "设置" }).click();
-  await page.getByRole("button", { name: "历史" }).click();
+  await page.getByRole("button", { name: "历史", exact: true }).click();
   const max = page.getByRole("spinbutton", { name: "最大条数" });
   await max.fill("1");
   await page.getByRole("button", { name: "完成" }).click();
@@ -236,7 +240,7 @@ test("a retention limit is saved when leaving settings and still applied after r
   await page.reload();
   await expect(page.getByRole("option", { name: /newest note/ })).toHaveCount(0);
   await page.getByRole("button", { name: "设置" }).click();
-  await page.getByRole("button", { name: "历史" }).click();
+  await page.getByRole("button", { name: "历史", exact: true }).click();
   await expect(page.getByRole("spinbutton", { name: "最大条数" })).toHaveValue("1");
 });
 
@@ -247,10 +251,10 @@ test("a hotkey that fails to register is not stored by the next settings save", 
     window.__movoE2E.failNextHotkey = true;
   });
   await page.getByRole("button", { name: "录制" }).click();
-  await page.getByPlaceholder("按下按键…").press("Control+Shift+K");
+  await page.getByRole("button", { name: "按下按键…" }).press("Control+Shift+K");
   await expect(page.getByRole("status")).toContainText("全局热键");
   await expect(page.getByText("Ctrl + Shift + K")).toHaveCount(0);
-  await page.getByRole("button", { name: "历史" }).click();
+  await page.getByRole("button", { name: "历史", exact: true }).click();
   await page.getByPlaceholder("应用名，如 chrome").fill("notepad.exe");
   await page.getByRole("button", { name: "添加" }).click();
   await expect(page.getByText("notepad.exe")).toBeVisible();
@@ -265,10 +269,10 @@ test("a short PIN is rejected and a valid PIN gates the history", async ({ page 
   await openHistory(page, history());
   await page.getByRole("button", { name: "设置" }).click();
   await page.getByRole("button", { name: "设置 PIN" }).click();
-  const pin = page.getByLabel("新 PIN（4 位以上）");
+  const pin = page.getByLabel("新 PIN");
   await pin.fill("12");
   await page.getByRole("button", { name: "保存" }).click();
-  await expect(page.getByRole("status")).toContainText("请输入至少 4 位数字");
+  await expect(pin).toHaveAccessibleDescription(/请输入至少 4 位数字/);
   await expect(pin).toBeVisible();
   await pin.fill("1234");
   await page.getByRole("button", { name: "保存" }).click();
@@ -277,7 +281,7 @@ test("a short PIN is rejected and a valid PIN gates the history", async ({ page 
   const gate = page.getByLabel("输入 PIN");
   await gate.fill("0000");
   await gate.press("Enter");
-  await expect(page.getByText("PIN 错误")).toBeVisible();
+  await expect(gate).toHaveAccessibleDescription(/PIN 错误/);
   await expect(page.getByRole("option")).toHaveCount(0);
   await gate.fill("1234");
   await gate.press("Enter");
@@ -319,7 +323,7 @@ test("empty history, no matches, a filter, and a search failure are different st
 test("Enter in a snippet inserts a newline and does not paste", async ({ page }) => {
   await openHistory(page, history());
   await page.getByRole("button", { name: "新建片段" }).click();
-  const box = page.getByRole("textbox", { name: "新建片段" });
+  const box = page.getByRole("dialog", { name: "新建片段" }).getByRole("textbox", { name: "片段" });
   await box.fill("line one");
   await box.press("Enter");
   await expect(box).toHaveValue("line one\n");
@@ -408,7 +412,7 @@ test("narrow window keeps paste reachable and reduced motion removes transitions
   await expect.poll(() => pastes(page)).toEqual(["pin"]);
 
   await page.emulateMedia({ reducedMotion: "reduce" });
-  const duration = await page.locator(".chip").first().evaluate((el) => getComputedStyle(el).transitionDuration);
+  const duration = await page.locator(".list > .row").first().evaluate((el) => getComputedStyle(el).transitionDuration);
   expect(duration).toBe("0s");
 });
 
@@ -423,6 +427,8 @@ declare global {
       searchDelayMs: number;
       failNextHotkey: boolean;
       copies: string[];
+      texts: string[];
+      queued: string[];
       hides: number;
       hideOverlay: () => void;
       showOverlay: () => void;
