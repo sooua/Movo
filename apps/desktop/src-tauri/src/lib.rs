@@ -4,7 +4,10 @@
 mod config;
 mod pairing;
 
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use base64::Engine;
 use config::{Config, Settings};
@@ -58,9 +61,33 @@ struct TrayItems {
     quit: tauri::menu::MenuItem<tauri::Wry>,
 }
 
-/// Place an item back on the system clipboard — text or image. Returns an error
-/// only if the item has neither payload.
-fn place_on_clipboard(id: &str, store: &Store) -> Result<(), String> {
+/// Items waiting to be pasted one per paste keystroke (the paste queue). While
+/// it holds anything, the paste chord is a global shortcut that pastes the next
+/// item instead of whatever is on the clipboard.
+struct PasteQueue(Mutex<VecDeque<String>>);
+
+/// The chord the paste queue takes over: the platform's own paste keystroke.
+const QUEUE_KEY: &str = "CommandOrControl+V";
+
+/// How often sensitive items are checked for expiry.
+const EXPIRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Place an item back on the system clipboard — text or image. With `plain`,
+/// any text payload (rich text, file paths) goes back as plain text only.
+/// Returns an error only if the item has neither payload.
+fn place_on_clipboard(id: &str, store: &Store, plain: bool) -> Result<(), String> {
+    if plain {
+        if let Some(text) = store.plain_text(id).map_err(|e| e.to_string())? {
+            return movo_clipboard::write_text(&text).map_err(|e| e.to_string());
+        }
+    }
     // Files: re-offer the file list (CF_HDROP) so it pastes into a file manager.
     if let Some(files) = store.files(id).map_err(|e| e.to_string())? {
         return movo_clipboard::write_files(&files).map_err(|e| e.to_string());
@@ -86,8 +113,32 @@ fn place_on_clipboard(id: &str, store: &Store) -> Result<(), String> {
 /// Copy an item back onto the system clipboard (no auto-paste — see
 /// [`paste_item`] for the copy-and-paste path). Handles text and image items.
 #[tauri::command]
-fn copy_item(id: String, store: State<Arc<Store>>) -> Result<(), String> {
-    place_on_clipboard(&id, &store)
+fn copy_item(id: String, plain: Option<bool>, store: State<Arc<Store>>) -> Result<(), String> {
+    place_on_clipboard(&id, &store, plain.unwrap_or(false))
+}
+
+/// Put arbitrary text on the clipboard (edited text, merged items, expanded
+/// snippets) without adding it to history as a new item.
+#[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    movo_clipboard::write_text(&text).map_err(|e| e.to_string())
+}
+
+/// Like [`copy_text`], then hide and paste into the app behind the overlay.
+#[tauri::command]
+fn paste_text(text: String, app: tauri::AppHandle) -> Result<bool, String> {
+    movo_clipboard::write_text(&text).map_err(|e| e.to_string())?;
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+        let _ = win.emit("overlay-hidden", ());
+    }
+    Ok(send_paste_keystroke())
+}
+
+/// Current clipboard text, used to fill a snippet's {clipboard} variable.
+#[tauri::command]
+fn clipboard_text() -> Option<String> {
+    movo_clipboard::read_text()
 }
 
 #[tauri::command]
@@ -112,8 +163,13 @@ fn search_items(
 /// `false` if input simulation was unavailable (content is still on the
 /// clipboard, so the user can paste manually).
 #[tauri::command]
-fn paste_item(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Result<bool, String> {
-    place_on_clipboard(&id, &store)?;
+fn paste_item(
+    id: String,
+    plain: Option<bool>,
+    app: tauri::AppHandle,
+    store: State<Arc<Store>>,
+) -> Result<bool, String> {
+    place_on_clipboard(&id, &store, plain.unwrap_or(false))?;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
@@ -155,6 +211,185 @@ fn delete_item(id: String, store: State<Arc<Store>>, trigger: State<SyncTrigger>
     Ok(())
 }
 
+/// Delete several items at once (multi-select).
+#[tauri::command]
+fn delete_items(
+    ids: Vec<String>,
+    store: State<Arc<Store>>,
+    trigger: State<SyncTrigger>,
+) -> Result<(), String> {
+    for id in &ids {
+        store.delete(id).map_err(|e| e.to_string())?;
+    }
+    trigger.0.notify_one();
+    Ok(())
+}
+
+/// Set an item's label (snippet group). Blank clears it.
+#[tauri::command]
+fn set_label(
+    id: String,
+    label: String,
+    store: State<Arc<Store>>,
+    trigger: State<SyncTrigger>,
+) -> Result<(), String> {
+    store.set_label(&id, &label).map_err(|e| e.to_string())?;
+    trigger.0.notify_one();
+    Ok(())
+}
+
+/// Open a link from a copied item in the default browser or mail app. Only
+/// http(s) and mailto links are opened; anything else is refused.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")) {
+        return Err("only http, https and mailto links can be opened".into());
+    }
+    // Arguments go straight to the program, never through a shell.
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Files to drag out of the window for an item, plus an icon for the drag
+/// image. Image items are written to a PNG in the cache folder first; file items
+/// drag their original paths (missing ones are skipped).
+#[derive(serde::Serialize)]
+struct DragPayload {
+    paths: Vec<String>,
+    icon: String,
+}
+
+#[tauri::command]
+fn drag_payload(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Result<DragPayload, String> {
+    let dir = drag_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let app_icon = dir.join("icon.png");
+    if !app_icon.exists() {
+        std::fs::write(&app_icon, include_bytes!("../icons/64x64.png")).map_err(|e| e.to_string())?;
+    }
+    let path_str = |p: &std::path::Path| p.to_string_lossy().to_string();
+    if let Some(files) = store.files(&id).map_err(|e| e.to_string())? {
+        let paths: Vec<String> = files
+            .into_iter()
+            .filter(|p| std::path::Path::new(p).exists())
+            .collect();
+        if paths.is_empty() {
+            return Err("the copied files no longer exist".into());
+        }
+        return Ok(DragPayload { paths, icon: path_str(&app_icon) });
+    }
+    if let Some(png) = store.image_png(&id).map_err(|e| e.to_string())? {
+        let short: String = id.chars().take(8).collect();
+        let file = dir.join(format!("movo-{short}.png"));
+        std::fs::write(&file, &png).map_err(|e| e.to_string())?;
+        let icon = match movo_clipboard::png_thumbnail(&png, 96) {
+            Some(thumb) => {
+                let p = dir.join(format!("thumb-{short}.png"));
+                std::fs::write(&p, thumb).map_err(|e| e.to_string())?;
+                p
+            }
+            None => app_icon,
+        };
+        return Ok(DragPayload { paths: vec![path_str(&file)], icon: path_str(&icon) });
+    }
+    Err("only images and files can be dragged as files".into())
+}
+
+fn drag_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("drag"))
+}
+
+/// Queue items to paste one per paste keystroke, then hide the window. Each
+/// press of the paste chord in any app pastes the next item; the chord goes
+/// back to normal once the queue is empty or cancelled.
+#[tauri::command]
+fn start_paste_queue(
+    ids: Vec<String>,
+    app: tauri::AppHandle,
+    queue: State<PasteQueue>,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return Err("nothing to queue".into());
+    }
+    let len = ids.len();
+    *queue.0.lock().expect("paste queue mutex poisoned") = ids.into();
+    let gs = app.global_shortcut();
+    if !gs.is_registered(QUEUE_KEY) && !arm_queue_key(&app) {
+        queue.0.lock().expect("paste queue mutex poisoned").clear();
+        return Err("the paste shortcut is taken by another app".into());
+    }
+    let _ = app.emit("paste-queue", len);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+        let _ = win.emit("overlay-hidden", ());
+    }
+    Ok(())
+}
+
+/// Empty the paste queue and give the paste chord back to the system.
+#[tauri::command]
+fn cancel_paste_queue(app: tauri::AppHandle, queue: State<PasteQueue>) {
+    queue.0.lock().expect("paste queue mutex poisoned").clear();
+    let _ = app.global_shortcut().unregister(QUEUE_KEY);
+    let _ = app.emit("paste-queue", 0);
+}
+
+fn arm_queue_key(app: &tauri::AppHandle) -> bool {
+    let Ok(shortcut) = QUEUE_KEY.parse::<Shortcut>() else {
+        return false;
+    };
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                // Shortcut (un)registration waits on the main thread, which is
+                // running this handler: do the work elsewhere.
+                let app = app.clone();
+                std::thread::spawn(move || paste_next_queued(&app));
+            }
+        })
+        .is_ok()
+}
+
+/// One paste-queue step: release the chord, put the next item on the
+/// clipboard, replay the keystroke into the focused app, re-arm if more remain.
+fn paste_next_queued(app: &tauri::AppHandle) {
+    let _ = app.global_shortcut().unregister(QUEUE_KEY);
+    let queue = app.state::<PasteQueue>();
+    let next = queue.0.lock().expect("paste queue mutex poisoned").pop_front();
+    let Some(id) = next else {
+        let _ = app.emit("paste-queue", 0);
+        return;
+    };
+    let store = app.state::<Arc<Store>>();
+    if place_on_clipboard(&id, &store, false).is_ok() {
+        // The user is still holding the modifier, so only the letter is sent.
+        use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+        if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
+            let _ = enigo.key(Key::Unicode('v'), Direction::Click);
+        }
+    }
+    let left = queue.0.lock().expect("paste queue mutex poisoned").len();
+    if left > 0 {
+        // Let the replayed keystroke land before the chord is captured again.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        if !arm_queue_key(app) {
+            queue.0.lock().expect("paste queue mutex poisoned").clear();
+        }
+    }
+    let _ = app.emit("paste-queue", queue.0.lock().expect("paste queue mutex poisoned").len());
+}
+
 #[tauri::command]
 fn get_paused(gate: State<CaptureGate>) -> bool {
     gate.0.load(std::sync::atomic::Ordering::Relaxed)
@@ -186,6 +421,7 @@ fn toggle_pin(id: String, store: State<Arc<Store>>, trigger: State<SyncTrigger>)
 #[tauri::command]
 fn add_snippet(
     text: String,
+    label: Option<String>,
     store: State<Arc<Store>>,
     trigger: State<SyncTrigger>,
 ) -> Result<(), String> {
@@ -200,6 +436,9 @@ fn add_snippet(
     // Absolute pin: a second submit must not toggle the snippet back off.
     if !rec.is_pinned {
         store.set_pinned(&rec.id, true).map_err(|e| e.to_string())?;
+    }
+    if let Some(label) = label {
+        store.set_label(&rec.id, &label).map_err(|e| e.to_string())?;
     }
     trigger.0.notify_one();
     Ok(())
@@ -300,11 +539,7 @@ fn restore_item(id: String, store: State<Arc<Store>>, trigger: State<SyncTrigger
 /// Returns the count removed.
 #[tauri::command]
 fn clear_history_before(days: u32, store: State<Arc<Store>>) -> Result<usize, String> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let cutoff = now - (days as i64) * 86_400_000;
+    let cutoff = now_ms() - (days as i64) * 86_400_000;
     store.clear_before(cutoff, true).map_err(|e| e.to_string())
 }
 
@@ -554,6 +789,7 @@ pub fn run() {
         // tauri.conf.json; the private signing key is user/CI-held, never here.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_drag::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -653,6 +889,37 @@ pub fn run() {
 
             let store = Arc::new(Store::open(dir.join("history.db"))?);
             app.manage(store.clone());
+            app.manage(PasteQueue(Mutex::new(VecDeque::new())));
+
+            // Drag-out copies from the last session are no longer in use.
+            if let Ok(d) = drag_dir(app.handle()) {
+                let _ = std::fs::remove_dir_all(d);
+            }
+
+            // Expire sensitive items on a timer: they must go even when nothing
+            // new is copied.
+            {
+                let store = store.clone();
+                let settings = settings.clone();
+                let handle = app.handle().clone();
+                let trigger = sync_trigger.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        if let Some(min) = settings.get().sensitive_ttl_minutes {
+                            let cutoff = now_ms() - i64::from(min) * 60_000;
+                            match store.expire_sensitive(cutoff) {
+                                Ok(0) => {}
+                                Ok(_) => {
+                                    let _ = handle.emit("clip-added", ());
+                                    trigger.notify_one();
+                                }
+                                Err(e) => eprintln!("[movo] sensitive expiry failed: {e}"),
+                            }
+                        }
+                        tokio::time::sleep(EXPIRY_INTERVAL).await;
+                    }
+                });
+            }
 
             // Phase-5 pairing state: durable device identity + founding group
             // key (created on first run). Commands use it to add/revoke devices.
@@ -758,6 +1025,24 @@ pub fn run() {
                 };
                 match store.insert(&item, source.as_deref(), is_sensitive, secret_kind) {
                     Ok(rec) => {
+                        // Recognise text in new images off the watcher thread,
+                        // then refresh the list once it's searchable.
+                        if rec.has_image && rec.ocr_text.is_none() && watch_settings.get().ocr_enabled {
+                            if let ClipItem::Image { png, .. } = &item {
+                                let png = png.clone();
+                                let id = rec.id.clone();
+                                let (store, handle, trigger) =
+                                    (store.clone(), handle.clone(), watch_trigger.clone());
+                                std::thread::spawn(move || {
+                                    if let Some(text) = movo_clipboard::recognize_text(&png) {
+                                        if store.set_ocr_text(&id, &text).is_ok() {
+                                            let _ = handle.emit("clip-added", ());
+                                            trigger.notify_one();
+                                        }
+                                    }
+                                });
+                            }
+                        }
                         let _ = handle.emit("clip-added", rec);
                         // Push this new item to peers now, not on the next tick.
                         watch_trigger.notify_one();
@@ -780,6 +1065,15 @@ pub fn run() {
             search_items,
             delete_item,
             restore_item,
+            delete_items,
+            set_label,
+            open_url,
+            drag_payload,
+            start_paste_queue,
+            cancel_paste_queue,
+            copy_text,
+            paste_text,
+            clipboard_text,
             toggle_favorite,
             toggle_pin,
             add_snippet,

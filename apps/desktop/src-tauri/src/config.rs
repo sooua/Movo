@@ -9,7 +9,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// User-chosen global hotkey accelerator (e.g. `CommandOrControl+Alt+H`).
@@ -23,6 +23,24 @@ pub struct Config {
     /// Retention: drop non-favorite items older than this many days. `None` =
     /// keep forever. Favorites are exempt from both limits.
     pub retention_days: Option<u32>,
+    /// Delete sensitive items (tokens, passwords) this many minutes after
+    /// capture. `None` = keep them like any other item.
+    pub sensitive_ttl_minutes: Option<u32>,
+    /// Recognise text in copied images so they can be searched.
+    pub ocr_enabled: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            hotkey: None,
+            excluded_apps: Vec::new(),
+            max_items: None,
+            retention_days: None,
+            sensitive_ttl_minutes: None,
+            ocr_enabled: true,
+        }
+    }
 }
 
 /// In-memory settings plus the file they persist to. Wrapped in a mutex so the

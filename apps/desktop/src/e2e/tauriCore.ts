@@ -19,6 +19,8 @@ export interface Item {
   secret_kind: string;
   created_at: number;
   updated_at: number;
+  ocr_text?: string | null;
+  label?: string;
   deleted?: boolean;
 }
 
@@ -27,6 +29,8 @@ interface Config {
   excluded_apps: string[];
   max_items: number | null;
   retention_days: number | null;
+  sensitive_ttl_minutes?: number | null;
+  ocr_enabled?: boolean;
 }
 
 interface DeviceRow {
@@ -81,6 +85,9 @@ let overlayHidden = false;
 const e2e = {
   pastes: [] as string[],
   copies: [] as string[],
+  /** Text pasted or copied directly (edited text, merges, snippet variables). */
+  texts: [] as string[],
+  queued: [] as string[],
   hides: 0,
   failNextPaste: false,
   pasteReturnsFalse: false,
@@ -108,7 +115,7 @@ declare global {
 window.__movoE2E = e2e;
 
 function publicItem(it: Item): Item {
-  const copy = { ...it };
+  const copy = { ocr_text: null, label: "", ...it };
   delete copy.deleted;
   return copy;
 }
@@ -248,6 +255,40 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       save();
       return it.is_pinned;
     }
+    case "delete_items": {
+      for (const id of (args.ids as string[]) ?? []) {
+        const it = db.items.find((row) => row.id === id && !row.deleted);
+        if (it) it.deleted = true;
+      }
+      save();
+      return null;
+    }
+    case "set_label": {
+      const it = db.items.find((row) => row.id === args.id && !row.deleted);
+      if (!it) throw new Error("missing item");
+      it.label = String(args.label ?? "").trim();
+      save();
+      return null;
+    }
+    case "paste_text":
+      e2e.texts.push(String(args.text ?? ""));
+      return true;
+    case "copy_text":
+      e2e.texts.push(String(args.text ?? ""));
+      return null;
+    case "clipboard_text":
+      return "";
+    case "start_paste_queue":
+      e2e.queued = [...((args.ids as string[]) ?? [])];
+      e2e.hideOverlay();
+      return null;
+    case "cancel_paste_queue":
+      e2e.queued = [];
+      return null;
+    case "open_url":
+      return null;
+    case "drag_payload":
+      throw new Error("drag is native only");
     case "add_snippet": {
       const text = String(args.text ?? "").trim();
       if (!text) throw new Error("empty snippet");
@@ -272,6 +313,7 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
           secret_kind: "",
           created_at: now,
           updated_at: now,
+          label: String(args.label ?? "").trim(),
         });
       }
       save();
@@ -299,6 +341,8 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
         excluded_apps: [...(config.excluded_apps ?? [])],
         max_items: toLimit(config.max_items),
         retention_days: toLimit(config.retention_days),
+        sensitive_ttl_minutes: toLimit(config.sensitive_ttl_minutes),
+        ocr_enabled: config.ocr_enabled ?? true,
       };
       const removed = prune();
       save();

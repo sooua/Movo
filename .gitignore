@@ -18,3 +18,6 @@ apps/desktop/src-tauri/icon-src.png
 **/test-results/
 **/playwright-report/
 **/blob-report/
+
+# Local previews and scratch output
+.tmp/

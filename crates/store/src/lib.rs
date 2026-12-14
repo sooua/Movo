@@ -45,6 +45,10 @@ pub struct Record {
     pub secret_kind: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Text recognised in an image item (OCR), filled in after capture.
+    pub ocr_text: Option<String>,
+    /// User label / group (snippet groups); "" when unset.
+    pub label: String,
 }
 
 /// A paired device on the allowlist (phase 5). `recipient` is the device's age
@@ -82,6 +86,10 @@ pub struct SyncRow {
     pub is_deleted: bool,
     pub created_at: i64,
     pub hlc: String,
+    #[serde(default)]
+    pub ocr_text: Option<String>,
+    #[serde(default)]
+    pub label: String,
 }
 
 pub struct Store {
@@ -205,15 +213,14 @@ impl Store {
         };
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
-                    c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
-                    i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL \
+            &format!(
+            "SELECT {RECORD_COLS} \
              FROM clipboard_fts f \
              JOIN clipboard_items i ON i.id = f.item_id \
              JOIN clipboard_content c ON c.item_id = i.id \
              WHERE f.body MATCH ?1 AND i.is_deleted = 0 \
-             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?2",
-        )?;
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?2"
+        ))?;
         let rows = stmt
             .query_map(params![match_query, limit], row_to_record)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -224,13 +231,12 @@ impl Store {
     pub fn list(&self, limit: u32) -> Result<Vec<Record>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
-                    c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
-                    i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL \
+            &format!(
+            "SELECT {RECORD_COLS} \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.is_deleted = 0 \
-             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?1",
-        )?;
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?1"
+        ))?;
         let rows = stmt
             .query_map(params![limit], row_to_record)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -346,6 +352,52 @@ impl Store {
         Ok(pinned)
     }
 
+    /// Store the text recognised in an image item and index it for search.
+    /// Stamps a fresh HLC so the text reaches peers.
+    pub fn set_ocr_text(&self, id: &str, text: &str) -> Result<()> {
+        let hlc = self.stamp();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE clipboard_content SET ocr_text = ?2 WHERE item_id = ?1",
+            params![id, text],
+        )?;
+        conn.execute(
+            "UPDATE clipboard_items SET hlc = ?2 WHERE id = ?1",
+            params![id, hlc],
+        )?;
+        refresh_fts(&conn, id)
+    }
+
+    /// Set an item's label (snippet group). Blank clears it.
+    pub fn set_label(&self, id: &str, label: &str) -> Result<()> {
+        let hlc = self.stamp();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE clipboard_items SET label = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?1",
+            params![id, label.trim(), now_ms(), hlc],
+        )?;
+        Ok(())
+    }
+
+    /// Soft-delete sensitive items captured before `cutoff_ms` (auto-expiry).
+    /// Favorites and pinned items are kept. Tombstones carry a fresh HLC so the
+    /// removal reaches peers. Returns the number of items expired.
+    pub fn expire_sensitive(&self, cutoff_ms: i64) -> Result<usize> {
+        let ids = {
+            let conn = self.conn.lock().expect("store mutex poisoned");
+            collect_ids(
+                &conn,
+                "SELECT id FROM clipboard_items WHERE is_sensitive = 1 AND is_deleted = 0 \
+                 AND is_favorite = 0 AND is_pinned = 0 AND created_at < ?1",
+                params![cutoff_ms],
+            )?
+        };
+        for id in &ids {
+            self.delete(id)?;
+        }
+        Ok(ids.len())
+    }
+
     /// Enforce the retention policy by hard-deleting rows (freeing disk, unlike
     /// [`delete`]'s soft-delete). Favorites and pinned items (snippets) are
     /// always kept and never counted against `max_items`. Returns the number of
@@ -453,7 +505,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, c.image_png, \
                     i.source_app, i.is_favorite, i.is_sensitive, i.is_deleted, i.created_at, i.hlc, \
-                    i.secret_kind, i.is_pinned, c.html \
+                    i.secret_kind, i.is_pinned, c.html, c.ocr_text, i.label \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.hlc > ?1 ORDER BY i.hlc ASC",
         )?;
@@ -476,6 +528,8 @@ impl Store {
                     secret_kind: r.get(12)?,
                     is_pinned: r.get(13)?,
                     html: r.get(14)?,
+                    ocr_text: r.get(15)?,
+                    label: r.get(16)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -518,10 +572,19 @@ impl Store {
                 let updated = parse_wall(&row.hlc).unwrap_or(0) as i64;
                 conn.execute(
                     "UPDATE clipboard_items \
-                     SET is_favorite = ?2, is_pinned = ?6, is_deleted = ?3, updated_at = ?4, hlc = ?5 \
+                     SET is_favorite = ?2, is_pinned = ?6, is_deleted = ?3, updated_at = ?4, hlc = ?5, label = ?7 \
                      WHERE id = ?1",
-                    params![row.id, row.is_favorite, row.is_deleted, updated, row.hlc, row.is_pinned],
+                    params![row.id, row.is_favorite, row.is_deleted, updated, row.hlc, row.is_pinned, row.label],
                 )?;
+                // OCR text is filled in after capture, so a later stamp may be
+                // the first to carry it.
+                if row.ocr_text.is_some() {
+                    conn.execute(
+                        "UPDATE clipboard_content SET ocr_text = ?2 WHERE item_id = ?1",
+                        params![row.id, row.ocr_text],
+                    )?;
+                    refresh_fts(&conn, &row.id)?;
+                }
                 Ok(true)
             }
             None => {
@@ -529,8 +592,8 @@ impl Store {
                 conn.execute(
                     "INSERT INTO clipboard_items \
                      (id, content_hash, kind, preview_text, source_app, is_favorite, \
-                      is_sensitive, secret_kind, is_deleted, created_at, updated_at, hlc, is_pinned) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)",
+                      is_sensitive, secret_kind, is_deleted, created_at, updated_at, hlc, is_pinned, label) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
                     params![
                         row.id,
                         row.content_hash,
@@ -544,20 +607,15 @@ impl Store {
                         created,
                         row.hlc,
                         row.is_pinned,
+                        row.label,
                     ],
                 )?;
                 conn.execute(
-                    "INSERT INTO clipboard_content (item_id, plain_text, image_png, html) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![row.id, row.plain_text, row.image_png, row.html],
+                    "INSERT INTO clipboard_content (item_id, plain_text, image_png, html, ocr_text) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![row.id, row.plain_text, row.image_png, row.html, row.ocr_text],
                 )?;
-                conn.execute(
-                    "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
-                    params![
-                        row.id,
-                        fts_body(row.preview_text.clone(), row.plain_text.as_deref())
-                    ],
-                )?;
+                refresh_fts(&conn, &row.id)?;
                 Ok(true)
             }
         }
@@ -733,6 +791,12 @@ fn migrate(conn: &Connection) -> Result<String> {
     // Rich-text sidecar: HTML payload for formatted paste-back (item stays a
     // normal text/url row; this just rides along in the content table).
     let _ = conn.execute("ALTER TABLE clipboard_content ADD COLUMN html TEXT", []);
+    // OCR text for image items, and a user label (snippet group).
+    let _ = conn.execute("ALTER TABLE clipboard_content ADD COLUMN ocr_text TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE clipboard_items ADD COLUMN label TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     // devices predating step 5 lack the iroh node id column.
     let _ = conn.execute(
         "ALTER TABLE devices ADD COLUMN endpoint_id TEXT NOT NULL DEFAULT ''",
@@ -989,13 +1053,43 @@ fn fts_query(input: &str) -> Option<String> {
     }
 }
 
+/// Column list every [`Record`] query selects, in [`row_to_record`] order.
+const RECORD_COLS: &str = "i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
+     c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
+     i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL, c.ocr_text, i.label";
+
+/// Rebuild an item's search row from its current preview, text and OCR text.
+fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
+    let row: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT i.preview_text, c.plain_text, c.ocr_text FROM clipboard_items i \
+             JOIN clipboard_content c ON c.item_id = i.id WHERE i.id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    conn.execute("DELETE FROM clipboard_fts WHERE item_id = ?1", params![id])?;
+    if let Some((preview, plain, ocr)) = row {
+        let mut body = fts_body(preview, plain.as_deref());
+        if let Some(o) = ocr {
+            body.push(' ');
+            body.push_str(&o);
+        }
+        conn.execute(
+            "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
+            params![id, body],
+        )?;
+    }
+    Ok(())
+}
+
 fn fetch(conn: &Connection, id: &str) -> Result<Record> {
     let rec = conn.query_row(
-        "SELECT i.id, i.content_hash, i.kind, i.preview_text, c.plain_text, \
-                c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
-                i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL \
-         FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
-         WHERE i.id = ?1",
+        &format!(
+            "SELECT {RECORD_COLS} \
+             FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
+             WHERE i.id = ?1"
+        ),
         params![id],
         row_to_record,
     )?;
@@ -1018,6 +1112,8 @@ fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
         updated_at: r.get(11)?,
         secret_kind: r.get(12)?,
         has_html: r.get(13)?,
+        ocr_text: r.get(14)?,
+        label: r.get(15)?,
     })
 }
 
@@ -1511,6 +1607,61 @@ mod tests {
         assert!(list.iter().any(|r| r.id == "remote-device-row"));
         // Content + FTS came across too.
         assert_eq!(s.search("peer", 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ocr_text_is_searchable_and_syncs() {
+        let s = mem();
+        let img = s
+            .insert(&ClipItem::from_png(vec![1, 2, 3], 1, 1), None, false, "")
+            .unwrap();
+        s.set_ocr_text(&img.id, "invoice total").unwrap();
+        let hits = s.search("invoice", 100).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].ocr_text.as_deref(), Some("invoice total"));
+
+        // A peer that already holds the image picks the text up on merge.
+        let peer = mem();
+        let mut row = s.changes_since(None).unwrap().pop().unwrap();
+        row.ocr_text = None;
+        peer.merge(&row).unwrap();
+        assert!(peer.search("invoice", 100).unwrap().is_empty());
+        let mut later = s.changes_since(None).unwrap().pop().unwrap();
+        later.hlc = tok(u64::MAX);
+        assert!(peer.merge(&later).unwrap());
+        assert_eq!(peer.search("invoice", 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn label_persists_and_syncs() {
+        let s = mem();
+        let r = s
+            .insert(&ClipItem::from_text("addr").unwrap(), Some("snippet"), false, "")
+            .unwrap();
+        s.set_label(&r.id, "  Work ").unwrap();
+        assert_eq!(s.list(10).unwrap()[0].label, "Work");
+        let peer = mem();
+        peer.merge(&s.changes_since(None).unwrap().pop().unwrap()).unwrap();
+        assert_eq!(peer.list(10).unwrap()[0].label, "Work");
+    }
+
+    #[test]
+    fn expire_sensitive_spares_recent_and_kept_items() {
+        let s = mem();
+        let secret = s
+            .insert(&ClipItem::from_text("tok1").unwrap(), None, true, "key")
+            .unwrap();
+        let kept = s
+            .insert(&ClipItem::from_text("tok2").unwrap(), None, true, "key")
+            .unwrap();
+        s.toggle_favorite(&kept.id).unwrap();
+        s.insert(&ClipItem::from_text("plain").unwrap(), None, false, "")
+            .unwrap();
+        assert_eq!(s.expire_sensitive(0).unwrap(), 0, "nothing older than epoch");
+        assert_eq!(s.expire_sensitive(i64::MAX).unwrap(), 1);
+        let ids: Vec<_> = s.list(10).unwrap().into_iter().map(|r| r.id).collect();
+        assert!(!ids.contains(&secret.id));
+        assert_eq!(ids.len(), 2);
     }
 
     #[test]
