@@ -262,14 +262,11 @@ textarea,
 .idx {
   flex: none;
   min-width: 16px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: 11px;
+  font-weight: 500;
   text-align: center;
   font-variant-numeric: tabular-nums;
-}
-.idx[data-hot] {
-  color: var(--text-secondary);
-  font-weight: 500;
 }
 .kind {
   display: grid;
@@ -296,9 +293,16 @@ textarea,
 .previewImg {
   display: flex;
   align-items: center;
+  gap: 8px;
+}
+.previewCaption {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .rowThumb {
   display: block;
+  flex: none;
   max-width: 120px;
   max-height: 24px;
   border: 1px solid var(--border);
@@ -394,6 +398,21 @@ textarea,
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.filePath {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.4;
+  white-space: normal;
+}
+.fileName {
+  font-weight: 500;
+  word-break: break-all;
+}
+.fileDir {
+  color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   word-break: break-all;
@@ -429,6 +448,7 @@ textarea,
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
 }
 
 /* banner + toast */
@@ -1023,11 +1043,14 @@ textarea,
 }
 
 /* Search clear button, inside the field on the right */
+/* Centred with auto margins: the button's press animation owns its transform. */
 .searchField .searchClear {
   position: absolute;
-  top: 50%;
+  top: 0;
   right: 6px;
-  transform: translateY(-50%);
+  bottom: 0;
+  height: max-content;
+  margin-block: auto;
 }
 .searchField .searchInput {
   padding-right: 36px;
@@ -1074,4 +1097,138 @@ textarea,
 .row.stack .ctl > .chipAdd {
   flex: 1;
   padding: 0;
+}
+
+/* The sentinel at the end of a cut list; reaching it fetches the next page. */
+.listMore {
+  flex: none;
+  height: 1px;
+}
+.maskedText {
+  letter-spacing: 0.04em;
+}
+
+/* Narrow windows: the detail sits under the list instead of beside it, so the
+   search box and the actions both get the full width. */
+@media (max-width: 760px) {
+  .history {
+    flex-direction: column;
+  }
+  .historyList {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    min-height: 160px;
+  }
+  .historyDetail {
+    flex: 0 0 44%;
+    border-left: 0;
+    border-top-right-radius: 12px;
+  }
+  .btnKbd {
+    display: none;
+  }
+  .detailActions {
+    gap: 4px;
+  }
+  /* The footer keeps paste, close and the way to the full list. */
+  .hintExtra {
+    display: none !important;
+  }
+
+  /* Settings: the nav shrinks to icons and keeps its names for assistive tech. */
+  .settings {
+    grid-template-columns: 52px minmax(0, 1fr);
+  }
+  .navItem {
+    justify-content: center;
+    padding: 0;
+  }
+  .navLabel {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .page {
+    padding: 16px 20px 24px;
+  }
+  /* A row's controls wrap under its label once both no longer fit side by side. */
+  .page .row:not(.stack) {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 24px;
+    row-gap: 8px;
+  }
+  .page .row:not(.stack) > .lbl {
+    flex: 1 1 160px;
+  }
+  .page .row:not(.stack) > .ctl {
+    margin-left: auto;
+  }
+}
+
+/* Search words marked in rows and in the detail */
+mark {
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--warning) 32%, transparent);
+  color: inherit;
+}
+
+/* Section headings in the unsearched list */
+.list > .listSection {
+  flex: none;
+  padding: 10px 10px 4px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+.list > .listSection:first-child {
+  padding-top: 2px;
+}
+
+/* Shortcut list */
+.shortcutList {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+.shortcutList > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 36px;
+}
+.shortcutList > div + div {
+  border-top: 1px solid var(--border-subtle);
+}
+.shortcutList dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.shortcutList dd {
+  margin: 0;
+  color: var(--text-secondary);
+}
+.scClick {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+.hintsMore {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.hintsMore:hover {
+  color: var(--foreground);
 }

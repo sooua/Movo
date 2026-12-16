@@ -117,6 +117,8 @@ export const e2e = {
   searchDelayMs: 0,
   failNextHotkey: false,
   /** AI requests made, and the reply (or error code) the next one gets. */
+  /** Files opened or revealed: "open:<path>" or "reveal:<path>". */
+  openedPaths: [] as string[],
   aiCalls: [] as { id: string; action: string; prompt: string | null }[],
   aiReply: null as string | null,
   failNextAi: null as string | null,
@@ -322,6 +324,13 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     case "open_url":
       return null;
+    case "open_path": {
+      const path = String(args.path);
+      // Paths with "missing" in them stand for files that are gone.
+      if (path.includes("missing")) return Promise.reject("file_missing");
+      e2e.openedPaths.push(`${args.reveal ? "reveal" : "open"}:${path}`);
+      return null;
+    }
     case "drag_payload":
       throw new Error("drag is native only");
     case "set_abbrev": {

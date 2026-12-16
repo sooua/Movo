@@ -1,30 +1,46 @@
-import { useEffect, useRef, type DragEvent, type MouseEvent, type RefObject } from "react";
+import { Fragment, useEffect, useRef, type DragEvent, type MouseEvent, type RefObject } from "react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
-import { Files, Image as ImageIcon, Link2, Lock, Pin, Plus, Search, Type, X } from "lucide-react";
+import { Files, Image as ImageIcon, Link2, Lock, Pin, Plus, Search, Star, Type, X } from "lucide-react";
 import { Button } from "../components/arc/button/button";
 import SegmentedControl from "../components/arc/segmented-control/segmented-control";
 import { Input } from "../components/arc/input/input";
 import { Select } from "../components/arc/select/select";
 import { motionTokens } from "../components/arc/motion-tokens";
 import type { Key, Tr } from "../i18n";
-import { relTime } from "../lib/format";
+import { daysAgo, relTime } from "../lib/format";
+import { imageCaption, maskSecret } from "../lib/smart";
 import type { Filter, Item } from "../lib/types";
 import { IconButton } from "../ui/IconButton";
 import { Detail, type ItemActions } from "./Detail";
+import { Highlight, searchTerms } from "./Highlight";
 import { RowThumb } from "./images";
 import { MultiPanel } from "./MultiPanel";
 
-const FILTERS: Filter[] = ["all", "text", "url", "image", "files", "favorite", "key", "password"];
+const FILTERS: Filter[] = ["all", "text", "url", "image", "files", "sensitive"];
 const FILTER_LABEL: Record<Filter, Key> = {
   all: "filter_all",
   text: "filter_text",
   url: "filter_url",
   image: "filter_image",
   files: "filter_files",
-  favorite: "filter_favorite",
-  key: "filter_key",
-  password: "filter_password",
+  sensitive: "filter_sensitive",
 };
+
+type Section = "section_pinned" | "section_favorites" | "section_today" | "rel_yesterday" | "section_earlier";
+
+/** Where a row sits in the unsearched list, which is ordered pins, favorites, then newest first. */
+function sectionOf(it: Item): Section {
+  if (it.is_pinned) return "section_pinned";
+  if (it.is_favorite) return "section_favorites";
+  const days = daysAgo(it.updated_at);
+  return days <= 0 ? "section_today" : days === 1 ? "rel_yesterday" : "section_earlier";
+}
+
+/** The row text: secrets stay masked on screen, images say what they show. */
+function rowText(it: Item): string {
+  if (it.is_sensitive) return maskSecret(it.preview_text, it.secret_kind);
+  return it.preview_text;
+}
 
 function KindIcon({ item }: { item: Item }) {
   const p = { size: 15, strokeWidth: 1.75, className: "kicon", "aria-hidden": true } as const;
@@ -56,16 +72,19 @@ export function HistoryView({
   pasteBusy,
   query,
   filter,
+  favOnly,
   source,
   sources,
   platform,
   searchRef,
+  hasMore,
   onQuery,
   onClearSearch,
   onRetry,
   onFilter,
+  onFavOnly,
   onSource,
-  onPick,
+  onLoadMore,
   onRowClick,
   onDragItem,
   onNewSnippet,
@@ -81,16 +100,20 @@ export function HistoryView({
   pasteBusy: boolean;
   query: string;
   filter: Filter;
+  favOnly: boolean;
   source: string;
   sources: { value: string; label: string }[];
   platform: "mac" | "pc";
   searchRef: RefObject<HTMLInputElement | null>;
+  /** The list was cut at the fetch limit; scrolling to the end fetches more. */
+  hasMore: boolean;
   onQuery: (q: string) => void;
   onClearSearch: () => void;
   onRetry: () => void;
   onFilter: (f: Filter) => void;
+  onFavOnly: (on: boolean) => void;
   onSource: (s: string) => void;
-  onPick: (i: number) => void;
+  onLoadMore: () => void;
   onRowClick: (i: number, e: MouseEvent) => void;
   onDragItem: (it: Item, e: DragEvent) => void;
   onNewSnippet: () => void;
@@ -99,16 +122,37 @@ export function HistoryView({
 }) {
   const reduce = useReducedMotion();
   const listRef = useRef<HTMLUListElement>(null);
+  const moreRef = useRef<HTMLLIElement>(null);
+
+  // Reaching the end of a cut list fetches the next page. A filter that leaves
+  // the list short keeps the sentinel in view, so it keeps fetching until the
+  // list fills or the history runs out.
+  useEffect(() => {
+    const el = moreRef.current;
+    if (!hasMore || !el) return;
+    const io = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && onLoadMore(), {
+      root: listRef.current,
+      rootMargin: "200px",
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasMore, items.length, onLoadMore]);
 
   // Keyboard moves keep the cursor row in view.
   useEffect(() => {
     listRef.current?.querySelector<HTMLElement>('[data-cursor="true"]')?.scrollIntoView({ block: "nearest" });
   }, [selected]);
 
+  const terms = searchTerms(query);
+  // Search results are ranked, not dated, so only the plain list gets headings,
+  // and only when there is more than one section to tell apart.
+  const sections = terms.length ? null : items.map(sectionOf);
+  const showSections = !!sections && new Set(sections).size > 1;
+
   const markedItems = items.filter((it) => marked.has(it.id));
   const cursor = items[selected];
   // Why the list is empty decides what to tell the user to do next.
-  const emptyKey: Key = query.trim() ? "empty_search" : filter !== "all" || source !== "all" ? "empty_filter" : "empty";
+  const emptyKey: Key = query.trim() ? "empty_search" : filter !== "all" || favOnly || source !== "all" ? "empty_filter" : "empty";
 
   return (
     <div className="history">
@@ -156,6 +200,15 @@ export function HistoryView({
             value={filter}
             onValueChange={(v) => onFilter(v as Filter)}
           />
+          <IconButton
+            label={tr("favorites_only")}
+            variant={favOnly ? "secondary" : "ghost"}
+            aria-pressed={favOnly}
+            onClick={() => onFavOnly(!favOnly)}
+            data-testid="favorites-only"
+          >
+            <Star size={16} strokeWidth={1.75} fill={favOnly ? "currentColor" : "none"} aria-hidden="true" />
+          </IconButton>
           <IconButton label={tr("new_snippet")} variant="secondary" onClick={onNewSnippet} data-testid="new-snippet">
             <Plus size={16} strokeWidth={1.75} aria-hidden="true" />
           </IconButton>
@@ -192,9 +245,15 @@ export function HistoryView({
             )}
             {phase !== "error" && items.map((it, i) => {
               const isMarked = marked.has(it.id);
+              const heading = showSections && sections![i] !== sections![i - 1] ? sections![i] : null;
               return (
+                <Fragment key={it.id}>
+                {heading && (
+                  <li className="listSection" role="presentation">
+                    {tr(heading)}
+                  </li>
+                )}
                 <li
-                  key={it.id}
                   id={`clip-${it.id}`}
                   className="row"
                   role="option"
@@ -203,7 +262,6 @@ export function HistoryView({
                   data-marked={isMarked || undefined}
                   draggable
                   onDragStart={(e) => onDragItem(it, e)}
-                  onMouseEnter={() => onPick(i)}
                   onMouseDown={(e) => {
                     // Keep Shift-click from selecting text across rows.
                     if (e.shiftKey) e.preventDefault();
@@ -219,23 +277,25 @@ export function HistoryView({
                       transition={reduce ? { duration: 0 } : motionTokens.spring.morph}
                     />
                   )}
-                  <span className="idx" data-hot={i < 9 || undefined}>
-                    {i + 1}
-                  </span>
+                  <span className="idx">{i < 9 ? i + 1 : null}</span>
                   <span className="kind">
                     <KindIcon item={it} />
                   </span>
                   {it.has_image ? (
-                    <RowThumb id={it.id} label={tr("kind_image")} />
+                    <RowThumb id={it.id} caption={imageCaption(it, tr("kind_image"))} />
                   ) : (
-                    <span className="preview">{it.preview_text}</span>
+                    <span className="preview">
+                      <Highlight text={rowText(it)} terms={it.is_sensitive ? [] : terms} />
+                    </span>
                   )}
                   {it.label && <span className="rowLabel">{it.label}</span>}
                   {it.is_pinned && <Pin size={12} strokeWidth={1.75} className="pinDot" aria-label={tr("pin")} />}
-                  <span className="meta">{relTime(it.updated_at)}</span>
+                  <span className="meta">{relTime(it.updated_at, tr)}</span>
                 </li>
+                </Fragment>
               );
             })}
+            {hasMore && phase === "ready" && <li ref={moreRef} className="listMore" role="presentation" />}
           </motion.ul>
         </LayoutGroup>
       </section>
@@ -252,7 +312,7 @@ export function HistoryView({
             onClear={multi.clear}
           />
         ) : (
-          <Detail item={phase === "error" ? undefined : cursor} tr={tr} actions={actions} pasteBusy={pasteBusy} platform={platform} />
+          <Detail item={phase === "error" ? undefined : cursor} hint={items.length > 0} tr={tr} actions={actions} pasteBusy={pasteBusy} platform={platform} terms={terms} />
         )}
       </section>
     </div>
