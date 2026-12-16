@@ -23,7 +23,7 @@ export default defineConfig(({ mode }) => ({
         }
       : undefined,
   server: {
-    port: 1420,
+    port: 15420,
     strictPort: true,
     watch: { ignored: ["**/src-tauri/**"] },
   },

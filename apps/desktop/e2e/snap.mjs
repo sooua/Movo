@@ -82,7 +82,7 @@ await page.addInitScript((seed) => {
   devices: [],
   activeHotkey: "CommandOrControl+Alt+H",
 });
-await page.goto("http://127.0.0.1:1420/");
+await page.goto("http://127.0.0.1:15420/");
 await page.getByRole("option", { name: "明天开会讨论预算" }).waitFor({ timeout: 8000 }).catch(async () => {
   // Older UI rows are not options. Fall back to the visible text.
   await page.getByText("明天开会讨论预算").waitFor();
