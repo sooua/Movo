@@ -264,6 +264,46 @@ fn open_url(url: String) -> Result<(), String> {
     cmd.arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Open a copied file with its default app, or show it selected in its folder.
+/// Only absolute paths that exist on this machine are opened (an item synced
+/// from another device can name a path that is not here).
+#[tauri::command]
+fn open_path(path: String, reveal: bool) -> Result<(), String> {
+    let p = std::path::Path::new(path.trim());
+    if !p.is_absolute() || !p.exists() {
+        return Err("file_missing".into());
+    }
+    // Arguments go straight to the program, never through a shell.
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        // A Windows path cannot contain a double quote, so quoting is safe.
+        let mut c = std::process::Command::new("explorer");
+        if reveal {
+            c.raw_arg(format!("/select,\"{}\"", p.display()));
+        } else {
+            c.raw_arg(format!("\"{}\"", p.display()));
+        }
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        if reveal {
+            c.arg("-R");
+        }
+        c.arg(p);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(if reveal { p.parent().unwrap_or(p) } else { p });
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Files to drag out of the window for an item, plus an icon for the drag
 /// image. Image items are written to a PNG in the cache folder first; file items
 /// drag their original paths (missing ones are skipped).
@@ -1246,6 +1286,7 @@ pub fn run() {
             delete_items,
             set_label,
             open_url,
+            open_path,
             drag_payload,
             start_paste_queue,
             cancel_paste_queue,

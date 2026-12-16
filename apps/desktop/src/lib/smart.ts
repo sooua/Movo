@@ -14,6 +14,18 @@ export interface Smart {
   color?: string;
   /** Pretty-printed JSON, when the text parses as an object or array. */
   json?: string;
+  /** Looks like source code: shown in a monospace font, lines kept as they are. */
+  code?: boolean;
+}
+
+const CODE_LINE =
+  /[;{}]\s*$|^\s{2,}\S|=>|^\s*(import|export|const|let|var|function|def|class|return|if|for|while|fn|pub|use|package|public|private|SELECT|FROM|WHERE|#include)\b/i;
+
+/** Most non-blank lines read like code. A single line never counts. */
+export function looksLikeCode(text: string): boolean {
+  const lines = text.split("\n").filter((l) => l.trim());
+  if (lines.length < 2) return false;
+  return lines.filter((l) => CODE_LINE.test(l)).length / lines.length >= 0.5;
 }
 
 export function analyze(item: Item): Smart {
@@ -32,6 +44,7 @@ export function analyze(item: Item): Smart {
       // Not JSON.
     }
   }
+  if (!out.json && looksLikeCode(text)) out.code = true;
   return out;
 }
 
@@ -40,6 +53,28 @@ export function appName(source: string | null): string | null {
   if (!source || source === "snippet") return null;
   const base = source.replace(/\.exe$/i, "");
   return /^[a-z0-9-]+(\.[a-z0-9-]+){2,}$/i.test(base) ? base.split(".").pop()! : base;
+}
+
+/**
+ * A secret as it is shown on screen: a password is all dots; a long key keeps
+ * its recognisable prefix and last four characters ("sk-live-••••••F6gH").
+ * Paste and copy still use the real value.
+ */
+export function maskSecret(text: string, kind: string): string {
+  const t = text.trim();
+  if (kind === "password" || t.length < 20) return "••••••••";
+  return `${t.slice(0, 8)}••••••${t.slice(-4)}`;
+}
+
+/** What an image row says: the first line read from it, else its size. */
+export function imageCaption(item: Item, imageWord: string): string {
+  const line = item.ocr_text
+    ?.split("\n")
+    .find((l) => l.trim())
+    ?.trim();
+  if (line) return line;
+  const size = item.preview_text.match(/\d+\s*×\s*\d+/)?.[0];
+  return size ? `${imageWord} ${size}` : imageWord;
 }
 
 export const isSnippet = (it: Item) => it.source_app === "snippet";

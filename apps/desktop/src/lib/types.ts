@@ -19,7 +19,7 @@ export interface Item {
   abbrev: string;
 }
 
-export type Filter = "all" | "text" | "url" | "image" | "files" | "favorite" | "key" | "password";
+export type Filter = "all" | "text" | "url" | "image" | "files" | "sensitive";
 
 export interface Config {
   hotkey: string | null;
