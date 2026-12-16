@@ -400,9 +400,11 @@ test("filters stay on one row and every filter remains reachable", async ({ page
   const allBox = await all.boundingBox();
   expect(toolbarBox && allBox && toolbarBox.height).toBeLessThan(allBox!.height + 18);
   await expect(page.getByRole("button", { name: "新建片段" })).toBeVisible();
-  await page.getByRole("button", { name: "密码" }).click();
-  await expect(page.getByRole("button", { name: "密码" })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "敏感" }).click();
+  await expect(page.getByRole("button", { name: "敏感" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("status")).toContainText("这个筛选下没有内容");
+  // The detail side has nothing to point at while the list is empty.
+  await expect(page.locator(".detailEmpty")).toHaveText("");
 });
 
 test("narrow window keeps paste reachable and reduced motion removes transitions", async ({ page }) => {
@@ -459,7 +461,7 @@ test("a snippet abbreviation is saved and a duplicate is explained next to the f
 test("AI shows up once set up, skips sensitive items, and opens its result for editing", async ({ page }) => {
   await openHistory(page, [
     ...history(),
-    item({ id: "secret", preview_text: "sk-live-123456", is_sensitive: true, secret_kind: "key" }),
+    item({ id: "secret", preview_text: "sk-live-1234567890abcdef", is_sensitive: true, secret_kind: "key" }),
   ]);
   await page.getByRole("option", { name: /middle note/ }).click();
   await expect(page.getByTestId("ai")).toHaveCount(0);
@@ -570,6 +572,7 @@ declare global {
       copies: string[];
       texts: string[];
       queued: string[];
+      openedPaths: string[];
       aiCalls: { id: string; action: string; prompt: string | null }[];
       aiReply: string | null;
       failNextAi: string | null;
@@ -580,3 +583,168 @@ declare global {
     };
   }
 }
+
+test("secrets stay masked on screen until revealed, and paste still sends the real value", async ({ page }) => {
+  const key = "sk-live-51Hf8aKJ2kLm9QpR7sT4uV6wX8yZ0aB2cD4eF6gH";
+  await openHistory(page, [...history(), item({ id: "secret", preview_text: key, is_sensitive: true, secret_kind: "key" })]);
+  const row = page.getByRole("option", { name: /sk-live-••••••F6gH/ });
+  await expect(row).toBeVisible();
+  await expect(page.getByText(key)).toHaveCount(0);
+  await row.click();
+  // The previous selection fades out alongside, so look for text, not the panel.
+  await expect(page.locator(".detailBody .maskedText")).toHaveText("sk-live-••••••F6gH");
+  await page.getByTestId("reveal").click();
+  await expect(page.locator(".detailBody", { hasText: key })).toBeVisible();
+  await page.getByTestId("paste").click();
+  await expect.poll(() => pastes(page)).toEqual(["secret"]);
+});
+
+test("favorites toggle combines with the type filters", async ({ page }) => {
+  const now = Date.now();
+  await openHistory(page, [
+    item({ id: "fav-link", kind: "url", preview_text: "https://fav.example", is_favorite: true, updated_at: now - 1000 }),
+    item({ id: "link", kind: "url", preview_text: "https://plain.example", updated_at: now - 2000 }),
+    item({ id: "fav-text", preview_text: "favorite note", is_favorite: true, updated_at: now - 3000 }),
+  ]);
+  await page.getByTestId("favorites-only").click();
+  await expect(page.getByTestId("favorites-only")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("option")).toHaveCount(2);
+  await page.getByRole("button", { name: "链接", exact: true }).click();
+  await expect(page.getByRole("option")).toHaveText([/fav\.example/]);
+});
+
+test("hovering a row does not move the selection", async ({ page }) => {
+  await openHistory(page, history());
+  const first = page.getByRole("option").first();
+  await expect(first).toHaveAttribute("data-cursor", "true");
+  await page.getByRole("option").nth(2).hover();
+  await expect(first).toHaveAttribute("data-cursor", "true");
+  await expect(page.getByRole("option").nth(2)).toHaveAttribute("data-cursor", "false");
+});
+
+test("long histories load the next page at the end of the list; rows past 9 carry no number", async ({ page }) => {
+  const now = Date.now();
+  const many = Array.from({ length: 230 }, (_, i) =>
+    item({ id: `n${i}`, preview_text: `entry ${i}`, created_at: now - i * 1000, updated_at: now - i * 1000 }),
+  );
+  // Too many rows for the URL seed: write the store before the app loads.
+  await page.addInitScript((db) => {
+    localStorage.setItem("movo-e2e-db", db);
+    localStorage.setItem("movo-lang", "zh");
+  }, JSON.stringify({ items: many, config: { hotkey: null, excluded_apps: [], max_items: null, retention_days: null } }));
+  await page.goto("/");
+  await expect(page.getByRole("option")).toHaveCount(200);
+  await expect(page.locator(".idx").nth(8)).toHaveText("9");
+  await expect(page.locator(".idx").nth(9)).toHaveText("");
+  await page.getByRole("option").nth(199).scrollIntoViewIfNeeded();
+  await expect(page.getByRole("option")).toHaveCount(230);
+});
+
+test("times read as words in the UI language", async ({ page }) => {
+  const now = Date.now();
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  yesterday.setHours(12, 0, 0, 0);
+  await openHistory(page, [
+    item({ id: "now", preview_text: "just now", updated_at: now }),
+    item({ id: "min", preview_text: "minutes", updated_at: now - 5 * 60_000 }),
+    item({ id: "yday", preview_text: "yesterday", updated_at: yesterday.getTime() }),
+  ]);
+  await expect(page.locator(".list .meta")).toHaveText(["刚刚", "5 分钟前", "昨天"]);
+});
+
+test("narrow window stacks the detail under the list and keeps settings labels readable", async ({ page }) => {
+  await openHistory(page, history());
+  await page.setViewportSize({ width: 520, height: 640 });
+  const list = await page.getByRole("listbox").boundingBox();
+  const detail = await page.locator(".historyDetail").boundingBox();
+  expect(detail!.y).toBeGreaterThanOrEqual(list!.y + list!.height - 1);
+  expect(detail!.width).toBeGreaterThan(480);
+
+  await page.getByRole("button", { name: "设置" }).click();
+  const label = page.locator(".lbl", { hasText: "全局热键" });
+  expect((await label.boundingBox())!.width).toBeGreaterThan(120);
+  await expect(page.getByTestId("nav-history")).toHaveAccessibleName("历史");
+});
+
+test("the clear button sits centred in the search box", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByTestId("search").fill("note");
+  const input = (await page.getByTestId("search").boundingBox())!;
+  const clear = (await page.getByRole("button", { name: "清除搜索" }).boundingBox())!;
+  expect(Math.abs(clear.y + clear.height / 2 - (input.y + input.height / 2))).toBeLessThan(2);
+});
+
+test("code reads in a monospace block and JSON opens formatted", async ({ page }) => {
+  const now = Date.now();
+  await openHistory(page, [
+    item({ id: "code", preview_text: "const a = 1;\nif (a) {\n  run();\n}", updated_at: now - 1000 }),
+    item({ id: "json", preview_text: '{"name":"movo","n":1}', updated_at: now - 2000 }),
+    item({ id: "prose", preview_text: "Thanks!\n\nBest,\nAlex", updated_at: now - 3000 }),
+  ]);
+  await page.getByRole("option", { name: /const a/ }).click();
+  await expect(page.locator(".detailBody .codeBlock")).toContainText("if (a) {");
+  await page.getByRole("option", { name: /movo/ }).click();
+  await expect(page.locator(".detailBody .codeBlock", { hasText: '"name": "movo"' })).toBeVisible();
+  await page.getByTestId("format-json").click();
+  await expect(page.locator(".detailBody .codeBlock", { hasText: '{"name":"movo","n":1}' })).toBeVisible();
+  await page.getByRole("option", { name: /Thanks/ }).click();
+  await expect(page.locator(".detail .detailBody", { hasText: "Thanks!" }).locator(".codeBlock")).toHaveCount(0);
+});
+
+test("search words are marked in the rows and the detail", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByTestId("search").fill("middle");
+  await expect(page.getByRole("option")).toHaveCount(1);
+  await expect(page.getByRole("option").locator("mark")).toHaveText("middle");
+  await expect(page.locator(".detail .detailBody mark")).toHaveText("middle");
+});
+
+test("the plain list is split into pinned, favorites and days", async ({ page }) => {
+  const now = Date.now();
+  const lastWeek = now - 5 * 86_400_000;
+  await openHistory(page, [
+    item({ id: "p", preview_text: "pinned one", is_pinned: true, updated_at: lastWeek }),
+    item({ id: "f", preview_text: "favorite one", is_favorite: true, updated_at: lastWeek }),
+    item({ id: "t", preview_text: "today one", updated_at: now }),
+    item({ id: "e", preview_text: "old one", updated_at: lastWeek }),
+  ]);
+  await expect(page.locator(".listSection")).toHaveText(["置顶", "收藏", "今天", "更早"]);
+  // Headings are not options: numbers and keyboard moves skip them.
+  await expect(page.getByRole("option")).toHaveCount(4);
+  await page.getByTestId("search").fill("one");
+  await expect(page.locator(".listSection")).toHaveCount(0);
+});
+
+test("copied files can be opened or shown in their folder", async ({ page }) => {
+  await openHistory(page, [
+    item({ id: "files", kind: "files", preview_text: "a.pdf, gone.txt", plain_text: "C:\\docs\\a.pdf\nC:\\missing\\gone.txt" }),
+  ]);
+  await expect(page.locator(".fileName")).toHaveText(["a.pdf", "gone.txt"]);
+  await page.getByTestId("open-file").first().click();
+  await page.getByTestId("reveal-file").first().click();
+  await expect
+    .poll(() => page.evaluate(() => window.__movoE2E.openedPaths))
+    .toEqual(["open:C:\\docs\\a.pdf", "reveal:C:\\docs\\a.pdf"]);
+  await page.getByTestId("open-file").nth(1).click();
+  await expect(page.getByRole("status").filter({ hasText: "找不到这个文件" })).toBeVisible();
+});
+
+test("? opens the full shortcut list unless it is part of a search", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByTestId("search").press("?");
+  const dialog = page.getByRole("dialog", { name: "快捷键" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText("连续多选")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByTestId("search")).toHaveValue("");
+
+  await page.getByTestId("search").fill("what");
+  await page.getByTestId("search").press("?");
+  await expect(page.getByTestId("search")).toHaveValue("what?");
+  await expect(dialog).toHaveCount(0);
+
+  await page.getByTestId("open-shortcuts").click();
+  await expect(dialog).toBeVisible();
+});

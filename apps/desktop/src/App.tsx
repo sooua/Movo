@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { listen } from "@tauri-apps/api/event";
@@ -12,6 +12,7 @@ import type { ItemActions } from "./history/Detail";
 import { EditDialog } from "./history/EditDialog";
 import { HistoryView, type MultiActions, type Phase } from "./history/HistoryView";
 import { LabelDialog } from "./history/LabelDialog";
+import { ShortcutsDialog } from "./history/ShortcutsDialog";
 import { SnippetDialog } from "./history/SnippetDialog";
 import { fill, Lang, loadLang, saveLang, t, type Key } from "./i18n";
 import { appName, expandVariables, hasVariables, isSnippet, mergedText } from "./lib/smart";
@@ -23,6 +24,9 @@ import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { TitleBar } from "./ui/TitleBar";
 import { Toast, type Notice } from "./ui/Toast";
 
+/** Rows fetched per page of history. */
+const PAGE = 200;
+
 type View = "history" | "settings" | "locked";
 
 export function App() {
@@ -33,6 +37,10 @@ export function App() {
   const [resultQuery, setResultQuery] = useState("");
   const [phase, setPhase] = useState<Phase>("loading");
   const [filter, setFilter] = useState<Filter>("all");
+  const [favOnly, setFavOnly] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  // How many rows to fetch; grows a page at a time as the list is scrolled.
+  const [limit, setLimit] = useState(PAGE);
   const [selected, setSelected] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [tick, setTick] = useState(0);
@@ -96,7 +104,7 @@ export function App() {
     const timer = window.setTimeout(
       async () => {
         try {
-          const rows = await invoke<Item[]>("search_items", { query, limit: 200 });
+          const rows = await invoke<Item[]>("search_items", { query, limit });
           if (!alive) return;
           setItems(rows);
           setResultQuery(query);
@@ -118,7 +126,7 @@ export function App() {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [query, tick]);
+  }, [query, tick, limit]);
 
   const refreshAi = () =>
     invoke<Config>("get_config")
@@ -148,7 +156,9 @@ export function App() {
         disarmPaste();
         setQuery("");
         setFilter("all");
+        setFavOnly(false);
         setSource("all");
+        setLimit(PAGE);
         setMarked(new Set());
         setSelected(0);
         selectedIdRef.current = null;
@@ -182,17 +192,16 @@ export function App() {
       items.filter((it) => {
         if (source.startsWith("app:") && it.source_app !== source.slice(4)) return false;
         if (source.startsWith("group:") && it.label !== source.slice(6)) return false;
-        if (filter === "favorite") return it.is_favorite;
-        if (filter === "key") return it.secret_kind === "key";
-        if (filter === "password") return it.secret_kind === "password";
+        if (favOnly && !it.is_favorite) return false;
+        if (filter === "sensitive") return it.is_sensitive;
         if (filter !== "all") return it.kind === filter;
         return true;
       }),
-    [items, filter, source],
+    [items, filter, favOnly, source],
   );
 
   // A new search or filter starts a fresh selection.
-  useEffect(() => setMarked(new Set()), [query, filter, source]);
+  useEffect(() => setMarked(new Set()), [query, filter, favOnly, source]);
 
   useEffect(() => {
     if (selected >= visible.length) setSelected(Math.max(0, visible.length - 1));
@@ -250,6 +259,9 @@ export function App() {
   }
 
   const resultsReady = phase === "ready" && query === resultQuery;
+  // A full page came back, so there may be more behind it.
+  const hasMore = resultsReady && items.length >= limit;
+  const loadMore = useCallback(() => setLimit((l) => l + PAGE), []);
 
   function disarmPaste() {
     suppressArmedPaste.current = true;
@@ -366,6 +378,13 @@ export function App() {
     if (label !== it.label) await mutate("set_label", { id: it.id, label });
     else setTick((n) => n + 1);
   }
+  async function openPath(path: string, reveal: boolean) {
+    try {
+      await invoke("open_path", { path, reveal });
+    } catch (e) {
+      flash(String(e) === "file_missing" ? tr("file_missing") : String(e));
+    }
+  }
   async function openUrl(url: string) {
     try {
       await invoke("open_url", { url });
@@ -402,6 +421,7 @@ export function App() {
     del: (id) => void del(id),
     copyText: (text) => void copyText(text),
     open: (url) => void openUrl(url),
+    openPath: (path, reveal) => void openPath(path, reveal),
     ai: aiReady ? (it) => setAiItem(it) : undefined,
   };
 
@@ -462,7 +482,11 @@ export function App() {
     // their own Enter / Backspace, so activating a button never also pastes.
     if (target instanceof HTMLElement && target.closest("textarea, select, button, input") && !inSearch) return;
     const mod = e.metaKey || e.ctrlKey;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    if (e.key === "?" && !mod && !(inSearch && (searchRef.current?.value ?? "").length > 0)) {
+      // "?" opens the shortcut list unless it is part of a search being typed.
+      e.preventDefault();
+      setHelpOpen(true);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       const last = Math.max(visible.length - 1, 0);
       const next = e.key === "ArrowDown" ? Math.min(last, selected + 1) : Math.max(0, selected - 1);
@@ -574,13 +598,16 @@ export function App() {
               pasteBusy={pasteBusy}
               query={query}
               filter={filter}
+              favOnly={favOnly}
               source={source}
               sources={sources}
               platform={platform}
               searchRef={searchRef}
+              hasMore={hasMore}
               onQuery={(q) => {
                 setArmPaste(false);
                 setQuery(q);
+                setLimit(PAGE);
               }}
               onClearSearch={clearSearch}
               onRetry={() => setTick((n) => n + 1)}
@@ -589,8 +616,13 @@ export function App() {
                 selectedIdRef.current = null;
                 setSelected(0);
               }}
+              onFavOnly={(on) => {
+                setFavOnly(on);
+                selectedIdRef.current = null;
+                setSelected(0);
+              }}
               onSource={setSource}
-              onPick={pick}
+              onLoadMore={loadMore}
               onRowClick={rowClick}
               onDragItem={dragItem}
               onNewSnippet={() => setSnippetOpen(true)}
@@ -624,25 +656,36 @@ export function App() {
 
       {view === "history" && (
         <footer className="hints">
-          <span>
+          <span className="hintExtra">
             <Kbd keys={["up", "down"]} size="sm" platform={platform} /> {tr("hint_move")}
           </span>
           <span>
             <Kbd keys="enter" size="sm" platform={platform} /> {tr("hint_paste")}
           </span>
-          <span>
+          <span className="hintExtra">
             <Kbd keys={["shift", "enter"]} size="sm" platform={platform} /> {tr("hint_plain")}
           </span>
-          <span>
+          <span className="hintExtra">
             <Kbd keys="mod" size="sm" platform={platform} />
             <Kbd size="sm">1–9</Kbd> {tr("hint_quick")}
           </span>
           <span>
             <Kbd keys="esc" size="sm" platform={platform} /> {tr("hint_close")}
           </span>
+          <button
+            type="button"
+            className="hintsMore"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setHelpOpen(true)}
+            aria-keyshortcuts="?"
+            data-testid="open-shortcuts"
+          >
+            <Kbd size="sm">?</Kbd> {tr("shortcuts")}
+          </button>
         </footer>
       )}
 
+      <ShortcutsDialog tr={tr} open={helpOpen} onOpenChange={setHelpOpen} platform={platform} />
       <SnippetDialog tr={tr} open={snippetOpen} onOpenChange={setSnippetOpen} onSave={saveSnippet} />
       <EditDialog
         tr={tr}

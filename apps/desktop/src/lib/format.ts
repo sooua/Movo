@@ -1,11 +1,30 @@
 import type { KeyboardEvent } from "react";
+import { fill, type Tr } from "../i18n";
 
-export function relTime(ms: number): string {
-  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h`;
-  return `${Math.floor(s / 86400)}d`;
+/** Calendar days between two times: 0 for today, 1 for yesterday. */
+export function daysAgo(ms: number, now = Date.now()): number {
+  const day = (t: number) => new Date(t).setHours(0, 0, 0, 0);
+  return Math.round((day(now) - day(ms)) / 86_400_000);
+}
+
+/**
+ * How long ago, in the UI language: "刚刚 / 5 分钟前 / 3 小时前 / 昨天 / 4 天前",
+ * then a short date. "Yesterday" goes by the calendar, not by 24 hours.
+ */
+export function relTime(ms: number, tr: Tr, now = Date.now()): string {
+  const s = Math.max(0, Math.floor((now - ms) / 1000));
+  if (s < 60) return tr("rel_now");
+  if (s < 3600) return fill(tr("rel_min"), { n: Math.floor(s / 60) });
+  const days = daysAgo(ms, now);
+  if (days <= 0) return fill(tr("rel_hour"), { n: Math.floor(s / 3600) });
+  if (days === 1) return tr("rel_yesterday");
+  if (days < 7) return fill(tr("rel_day"), { n: days });
+  const then = new Date(ms);
+  return then.toLocaleDateString(tr("date_locale"), {
+    month: "short",
+    day: "numeric",
+    ...(then.getFullYear() === new Date(now).getFullYear() ? {} : { year: "numeric" }),
+  });
 }
 
 export function formatBytes(n: number): string {

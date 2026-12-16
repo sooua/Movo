@@ -4,7 +4,7 @@ import { Button } from "../components/arc/button/button";
 import { Kbd } from "../components/arc/kbd/kbd";
 import { motionTokens } from "../components/arc/motion-tokens";
 import { fill, type Tr } from "../i18n";
-import { mergedText } from "../lib/smart";
+import { maskSecret, mergedText } from "../lib/smart";
 import type { Item } from "../lib/types";
 
 /** Actions for several selected items at once. */
@@ -48,7 +48,7 @@ export function MultiPanel({
       </div>
       <ol className="multiList">
         {items.map((it) => (
-          <li key={it.id}>{it.has_image ? `[${tr("kind_image")}]` : it.preview_text}</li>
+          <li key={it.id}>{it.has_image ? `[${tr("kind_image")}]` : it.is_sensitive ? maskSecret(it.preview_text, it.secret_kind) : it.preview_text}</li>
         ))}
       </ol>
       <p className="multiHint">

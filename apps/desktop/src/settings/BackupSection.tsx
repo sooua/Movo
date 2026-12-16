@@ -137,7 +137,7 @@ export function BackupSection({
         </SettingRow>
         <SettingRow
           title={tr("backup_now")}
-          description={status.last_ms ? fill(tr("backup_last"), { time: relTime(status.last_ms) }) : tr("backup_never")}
+          description={status.last_ms ? fill(tr("backup_last"), { time: relTime(status.last_ms, tr) }) : tr("backup_never")}
         >
           <Button variant="secondary" size="sm" loading={busy === "backup"} onClick={backupNow} data-testid="backup-now">
             {tr("backup_now")}
