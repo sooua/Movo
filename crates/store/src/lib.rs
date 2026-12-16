@@ -867,6 +867,14 @@ fn migrate(conn: &Connection) -> Result<String> {
         "ALTER TABLE clipboard_items ADD COLUMN abbrev TEXT NOT NULL DEFAULT ''",
         [],
     );
+    // Matches the list order (pinned, favorite, newest) so opening the overlay
+    // reads the first page instead of sorting every row. Created after the
+    // ALTERs above because older dbs only gain is_pinned there.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_order \
+         ON clipboard_items(is_deleted, is_pinned, is_favorite, updated_at)",
+        [],
+    )?;
     // devices predating step 5 lack the iroh node id column.
     let _ = conn.execute(
         "ALTER TABLE devices ADD COLUMN endpoint_id TEXT NOT NULL DEFAULT ''",
