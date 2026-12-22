@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { motion, useAnimate, useReducedMotion } from "motion/react";
 import { Lock } from "lucide-react";
@@ -16,12 +16,22 @@ export function PinGate({ tr, onUnlock }: { tr: Tr; onUnlock: () => void }) {
   const [err, setErr] = useState(false);
   const [busy, setBusy] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  // Hiding the window replaces this gate; a check still running then must not
+  // unlock the one that took its place.
+  const live = useRef(false);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
   const [field, animate] = useAnimate<HTMLDivElement>();
 
   async function submit() {
     if (!pin) return;
     setBusy(true);
     const ok = await invoke<boolean>("verify_pin", { pin }).catch(() => false);
+    if (!live.current) return;
     setBusy(false);
     if (ok) onUnlock();
     else {

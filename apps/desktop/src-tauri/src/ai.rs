@@ -44,7 +44,12 @@ pub fn migrate_key(saved_base_url: &str) {
     let Ok(legacy) = keyring::Entry::new(KEY_SERVICE, KEY_USER) else { return };
     let Ok(key) = legacy.get_password() else { return };
     if let Ok(entry) = key_entry(saved_base_url) {
-        if matches!(entry.get_password(), Err(keyring::Error::NoEntry)) && entry.set_password(&key).is_err() {
+        let kept = match entry.get_password() {
+            Ok(_) => true,
+            Err(keyring::Error::NoEntry) => entry.set_password(&key).is_ok(),
+            Err(_) => false,
+        };
+        if !kept {
             return; // Keep the old entry and try again on the next start.
         }
     }

@@ -116,6 +116,8 @@ export const e2e = {
   failSearch: false,
   pasteDelayMs: 0,
   searchDelayMs: 0,
+  /** Milliseconds a PIN check, and the question whether one is set, take. */
+  pinDelayMs: 0,
   failNextHotkey: false,
   /** Files opened or revealed: "open:<path>" or "reveal:<path>". */
   openedPaths: [] as string[],
@@ -487,7 +489,7 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     }
     case "pin_is_set":
-      return db.pin.length > 0;
+      return new Promise((r) => setTimeout(() => r(db.pin.length > 0), e2e.pinDelayMs));
     case "set_pin": {
       const pin = String(args.pin ?? "").trim();
       if (pin && !pinOk(pin)) throw new Error("pin must be 4 or more digits");
@@ -496,8 +498,8 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     }
     case "verify_pin": {
-      if (!db.pin) return true;
-      return String(args.pin ?? "").trim() === db.pin;
+      const ok = !db.pin || String(args.pin ?? "").trim() === db.pin;
+      return new Promise((r) => setTimeout(() => r(ok), e2e.pinDelayMs));
     }
     case "get_config":
       return db.config;

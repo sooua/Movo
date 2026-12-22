@@ -647,6 +647,7 @@ declare global {
       failSearch: boolean;
       pasteDelayMs: number;
       searchDelayMs: number;
+      pinDelayMs: number;
       failNextHotkey: boolean;
       copies: string[];
       texts: string[];
@@ -1086,4 +1087,60 @@ test("a wrong PIN clears the field and keeps it focused", async ({ page }) => {
   await expect(pin).toHaveAccessibleDescription(/PIN 错误/);
   await expect(pin).toHaveValue("");
   await expect(pin).toBeFocused();
+});
+
+test("a slow PIN check never shows history to the next summon", async ({ page }) => {
+  await openHistory(page, history());
+  await page.evaluate(() => {
+    const db = JSON.parse(localStorage.getItem("movo-e2e-db")!);
+    localStorage.setItem("movo-e2e-db", JSON.stringify({ ...db, pin: "1234" }));
+  });
+  await page.reload();
+  const gate = page.getByLabel("输入 PIN");
+  await gate.fill("1234");
+  await gate.press("Enter");
+  await expect(page.getByTestId("search")).toBeVisible();
+
+  // From here on, note any moment the history is on the page while it should be locked.
+  const watchLeaks = () =>
+    page.evaluate(() => {
+      const w = window as unknown as { leaks: number };
+      w.leaks = 0;
+      new MutationObserver(() => {
+        if (document.querySelector('[data-testid="search"]')) w.leaks += 1;
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+  const leaks = () => page.evaluate(() => (window as unknown as { leaks: number }).leaks);
+
+  // Hidden and reopened before the backend answers: locked right away.
+  await page.evaluate(() => {
+    window.__movoE2E.pinDelayMs = 300;
+    window.__movoE2E.hideOverlay();
+    window.__movoE2E.showOverlay();
+  });
+  await expect(gate).toBeVisible({ timeout: 200 });
+  await watchLeaks();
+
+  // A right PIN still being checked when the window hides does not unlock the next summon.
+  await gate.fill("1234");
+  await gate.press("Enter");
+  await page.evaluate(() => {
+    window.__movoE2E.hideOverlay();
+    window.__movoE2E.showOverlay();
+  });
+  await page.waitForTimeout(2000);
+  expect(await leaks()).toBe(0);
+  await expect(gate).toBeVisible();
+});
+
+test("the shortcut list does not stay open for the next summon", async ({ page }) => {
+  await openHistory(page, history());
+  await page.getByTestId("open-shortcuts").click();
+  const dialog = page.getByRole("dialog", { name: "快捷键" });
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => {
+    window.__movoE2E.hideOverlay();
+    window.__movoE2E.showOverlay();
+  });
+  await expect(dialog).toHaveCount(0);
 });

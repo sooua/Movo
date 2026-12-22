@@ -155,8 +155,18 @@ export function App() {
       .then((c) => setAiReady(!!c.ai_base_url?.trim() && !!c.ai_model?.trim()))
       .catch(() => {});
 
-  // Locks when a PIN is set.
-  const relock = () => invoke<boolean>("pin_is_set").then(setLocked).catch(() => setLocked((l) => l ?? false));
+  // Locks when a PIN is set. The last answer is kept so hiding the window can
+  // lock at once instead of waiting for the next one.
+  const pinSet = useRef(false);
+  const checkPin = () =>
+    invoke<boolean>("pin_is_set").then((set) => {
+      pinSet.current = set;
+      return set;
+    });
+  const relock = () => {
+    if (pinSet.current) setLocked(true);
+    return checkPin().then(setLocked).catch(() => setLocked((l) => l ?? false));
+  };
 
   const refreshDevices = () =>
     invoke<DeviceRow[]>("list_devices").then((d) => setDeviceCount(d.length)).catch(() => {});
@@ -196,6 +206,7 @@ export function App() {
       }),
       listen("overlay-hidden", () => {
         disarmPaste();
+        setHelpOpen(false);
         setSummon((n) => n + 1);
         // Lock now, not on the next summon, so history never flashes by first.
         void relock();
@@ -527,6 +538,7 @@ export function App() {
     }
     setShowSettings(false);
     refreshAi();
+    checkPin().catch(() => {});
   }
 
   function toggleTheme() {
