@@ -7,6 +7,14 @@ export function daysAgo(ms: number, now = Date.now()): number {
   return Math.round((day(now) - day(ms)) / 86_400_000);
 }
 
+/** Midnight `days` calendar days before today. */
+export function dayStart(days: number, now = Date.now()): number {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - days);
+  return d.getTime();
+}
+
 /**
  * How long ago, in the UI language: "刚刚 / 5 分钟前 / 3 小时前 / 昨天 / 4 天前",
  * then a short date. "Yesterday" goes by the calendar, not by 24 hours.

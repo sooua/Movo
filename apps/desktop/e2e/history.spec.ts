@@ -1144,3 +1144,62 @@ test("the shortcut list does not stay open for the next summon", async ({ page }
   });
   await expect(dialog).toHaveCount(0);
 });
+
+test("a group name or app name finds items, text matches first", async ({ page }) => {
+  const now = Date.now();
+  await openHistory(page, [
+    item({ id: "app", preview_text: "from the editor", source_app: "Code.exe", updated_at: now }),
+    item({ id: "text", preview_text: "code review", source_app: "chrome.exe", updated_at: now - 60_000 }),
+    item({ id: "group", preview_text: "12 Main St", source_app: "snippet", label: "客户地址", updated_at: now - 90_000 }),
+  ]);
+  const rows = page.getByRole("option");
+  await page.getByTestId("search").fill("code");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("code review");
+  // The detail shows why a row without the word is there.
+  await rows.nth(1).click();
+  await expect(page.locator(".detailFacts mark")).toHaveText("Code");
+
+  await page.getByTestId("search").fill("客户");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.locator(".rowLabel mark")).toHaveText("客户");
+});
+
+test("the date filter narrows the list, combines with a search, and can be cleared", async ({ page }) => {
+  const at = (days: number) => {
+    const d = new Date();
+    d.setDate(d.getDate() - days);
+    return d.getTime();
+  };
+  await openHistory(page, [
+    item({ id: "d0", preview_text: "note today", updated_at: at(0) }),
+    item({ id: "d6", preview_text: "note six days", updated_at: at(6) }),
+    item({ id: "d8", preview_text: "note eight days", updated_at: at(8) }),
+    item({ id: "d40", preview_text: "note forty days", updated_at: at(40) }),
+  ]);
+  const rows = page.getByRole("option", { name: /note/ });
+  const date = page.getByRole("combobox", { name: "时间" });
+  const choose = async (name: string) => {
+    await date.click();
+    await page.getByRole("option", { name, exact: true }).click();
+  };
+  await expect(rows).toHaveCount(4);
+  await choose("近 7 天");
+  await expect(rows).toHaveCount(2);
+  await expect(date).toContainText("近 7 天");
+  await choose("近 30 天");
+  await expect(rows).toHaveCount(3);
+  await page.getByTestId("search").fill("eight");
+  await expect(rows).toHaveCount(1);
+  await choose("今天");
+  await expect(rows).toHaveCount(0);
+  await page.getByTestId("clear-filters").click();
+  await expect(rows).toHaveCount(1);
+  // The next summon starts without it.
+  await choose("今天");
+  await page.evaluate(() => {
+    window.__movoE2E.hideOverlay();
+    window.__movoE2E.showOverlay();
+  });
+  await expect(rows).toHaveCount(4);
+});

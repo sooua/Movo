@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, type DragEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
-import { Check, Files, Image as ImageIcon, Link2, Lock, Pin, Plus, Search, Star, Type, X } from "lucide-react";
+import { CalendarDays, Check, Files, Image as ImageIcon, Link2, Lock, Pin, Plus, Search, Star, Type, X } from "lucide-react";
 import { Button } from "../components/arc/button/button";
 import SegmentedControl from "../components/arc/segmented-control/segmented-control";
 import { Input } from "../components/arc/input/input";
@@ -9,7 +9,7 @@ import { motionTokens } from "../components/arc/motion-tokens";
 import type { Key, Tr } from "../i18n";
 import { clockTime, daysAgo, relTime } from "../lib/format";
 import { colorOf, imageCaption, maskSecret } from "../lib/smart";
-import type { Filter, Item } from "../lib/types";
+import type { Filter, Item, Since } from "../lib/types";
 import { IconButton } from "../ui/IconButton";
 import { Detail, type ItemActions } from "./Detail";
 import { Highlight, searchTerms } from "./Highlight";
@@ -24,6 +24,13 @@ const FILTER_LABEL: Record<Filter, Key> = {
   image: "filter_image",
   files: "filter_files",
   sensitive: "filter_sensitive",
+};
+
+const SINCE_LABEL: Record<Since, Key> = {
+  any: "since_any",
+  today: "section_today",
+  week: "since_week",
+  month: "since_month",
 };
 
 type Section = "section_pinned" | "section_favorites" | "section_today" | "rel_yesterday" | "section_earlier";
@@ -78,6 +85,7 @@ export function HistoryView({
   favOnly,
   source,
   sources,
+  since,
   platform,
   searchRef,
   hasMore,
@@ -88,6 +96,7 @@ export function HistoryView({
   onFilter,
   onFavOnly,
   onSource,
+  onSince,
   onClearFilters,
   onLoadMore,
   onRowClick,
@@ -110,6 +119,7 @@ export function HistoryView({
   favOnly: boolean;
   source: string;
   sources: { value: string; label: string; icon?: ReactNode }[];
+  since: Since;
   platform: "mac" | "pc";
   searchRef: RefObject<HTMLInputElement | null>;
   /** The list was cut at the fetch limit; scrolling to the end fetches more. */
@@ -122,6 +132,7 @@ export function HistoryView({
   onFilter: (f: Filter) => void;
   onFavOnly: (on: boolean) => void;
   onSource: (s: string) => void;
+  onSince: (s: Since) => void;
   onClearFilters: () => void;
   onLoadMore: () => void;
   onRowClick: (i: number, e: MouseEvent) => void;
@@ -166,7 +177,7 @@ export function HistoryView({
   const markedItems = items.filter((it) => marked.has(it.id));
   const cursor = items[selected];
   // Why the list is empty decides what to tell the user to do next.
-  const filtered = filter !== "all" || favOnly || source !== "all";
+  const filtered = filter !== "all" || favOnly || source !== "all" || since !== "any";
   const emptyKey: Key = query.trim() ? "empty_search" : filtered ? "empty_filter" : "empty";
 
   return (
@@ -200,6 +211,19 @@ export function HistoryView({
                 <X size={14} strokeWidth={1.75} aria-hidden="true" />
               </IconButton>
             )}
+          </div>
+          {/* Only the icon until a range is picked. */}
+          <div className="rowSelect dateSelect" data-any={since === "any" || undefined} data-testid="date-filter">
+            <Select
+              label={tr("since_label")}
+              value={since}
+              options={(Object.keys(SINCE_LABEL) as Since[]).map((s) => ({
+                value: s,
+                label: tr(SINCE_LABEL[s]),
+                icon: s === "any" ? <CalendarDays size={16} strokeWidth={1.75} /> : undefined,
+              }))}
+              onValueChange={(v) => onSince(v as Since)}
+            />
           </div>
           {sources.length > 1 && (
             <div className="rowSelect sourceSelect" data-testid="source-filter">
@@ -311,7 +335,7 @@ export function HistoryView({
                       <Highlight text={rowText(it)} terms={it.is_sensitive ? [] : terms} />
                     </span>
                   )}
-                  {it.label && <span className="rowLabel">{it.label}</span>}
+                  {it.label && <span className="rowLabel"><Highlight text={it.label} terms={terms} /></span>}
                   {it.is_pinned && <Pin size={12} strokeWidth={1.75} className="pinDot" aria-label={tr("pin")} />}
                   <span className="meta">{when(it, showSections && sections![i] === "rel_yesterday")}</span>
                 </li>

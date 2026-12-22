@@ -2,6 +2,7 @@
 // `--mode e2e`. Production builds do not alias this file. Persistence is
 // localStorage so a reload checks that the UI really saved.
 
+import { appName } from "../lib/smart";
 import { emit } from "./bus";
 
 export interface Item {
@@ -186,10 +187,12 @@ interface ItemFilter {
   favorite: boolean;
   source_app: string | null;
   label: string | null;
+  since: number | null;
 }
 
+/** Mirrors Store::search_filtered: every word matches somewhere, app-only matches go last. */
 function search(query: string, limit: number, f?: ItemFilter): Item[] {
-  const q = query.trim().toLowerCase();
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   let rows = activeItems().filter(
     (it) =>
       !f ||
@@ -197,15 +200,15 @@ function search(query: string, limit: number, f?: ItemFilter): Item[] {
         (!f.sensitive || it.is_sensitive) &&
         (!f.favorite || it.is_favorite) &&
         (f.source_app === null || it.source_app === f.source_app) &&
-        (f.label === null || it.label === f.label)),
+        (f.label === null || it.label === f.label) &&
+        (f.since === null || it.updated_at >= f.since)),
   );
-  if (q) {
-    rows = rows.filter((it) => {
-      const hay = `${it.preview_text}\n${it.plain_text ?? ""}`.toLowerCase();
-      return hay.includes(q);
-    });
-  }
-  return rows.sort(byRecency).slice(0, limit).map(publicItem);
+  const own = (it: Item, w: string) =>
+    [it.preview_text, it.plain_text, it.ocr_text, it.label, it.abbrev].some((s) => s?.toLowerCase().includes(w));
+  const fromApp = (it: Item, w: string) => w.length >= 3 && !!appName(it.source_app)?.toLowerCase().includes(w);
+  rows = rows.filter((it) => words.every((w) => own(it, w) || fromApp(it, w)));
+  const appOnly = (it: Item) => Number(!words.every((w) => own(it, w)));
+  return rows.sort((a, b) => appOnly(a) - appOnly(b) || byRecency(a, b)).slice(0, limit).map(publicItem);
 }
 
 function toLimit(n: number | null | undefined): number | null {

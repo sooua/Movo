@@ -196,6 +196,7 @@ textarea,
   pointer-events: none;
 }
 .sourceSelect button,
+.dateSelect button,
 .searchField .searchInput {
   min-height: 40px;
 }
@@ -994,6 +995,24 @@ textarea,
   height: 1px;
   overflow: hidden;
   clip: rect(0 0 0 0);
+}
+
+.dateSelect {
+  flex: none;
+  width: auto;
+}
+.dateSelect[data-any] button {
+  justify-content: center;
+  width: 40px;
+  padding: 0;
+}
+.dateSelect[data-any] button [class*="valueText"] {
+  flex: none;
+  width: 16px;
+}
+.dateSelect[data-any] button [class*="optionLabel"],
+.dateSelect[data-any] button [class*="chevron"] {
+  display: none;
 }
 
 /* A deleted row folds away */

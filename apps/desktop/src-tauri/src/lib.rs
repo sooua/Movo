@@ -1171,6 +1171,21 @@ pub fn run() {
             app.manage(store.clone());
             app.manage(PasteQueue(Mutex::new(VecDeque::new())));
 
+            // After an upgrade the search index is completed while the app runs.
+            {
+                let store = store.clone();
+                std::thread::spawn(move || loop {
+                    match store.index_pending(50) {
+                        Ok(true) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                        Ok(false) => break,
+                        Err(e) => {
+                            eprintln!("[movo] search index: {e}");
+                            break;
+                        }
+                    }
+                });
+            }
+
             // Text expander: installs its keyboard hook only while switched on.
             let expander = expander::Expander::new(expander::Context {
                 store: store.clone(),
