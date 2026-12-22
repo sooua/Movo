@@ -290,6 +290,37 @@ test("a short PIN is rejected and a valid PIN gates the history", async ({ page 
   await expect(page.getByRole("option", { name: /deploy checklist/ })).toBeVisible();
 });
 
+test("hiding the window locks it at once, dialogs included", async ({ page }) => {
+  await openHistory(page, history());
+  // Without a PIN, hiding leaves the list as it was.
+  await page.evaluate(() => window.__movoE2E.hideOverlay());
+  await expect(page.getByRole("option", { name: /middle note/ })).toBeVisible();
+  await page.evaluate(() => window.__movoE2E.showOverlay());
+
+  await page.evaluate(() => {
+    const db = JSON.parse(localStorage.getItem("movo-e2e-db")!);
+    localStorage.setItem("movo-e2e-db", JSON.stringify({ ...db, pin: "1234" }));
+  });
+  await page.reload();
+  const gate = page.getByLabel("输入 PIN");
+  await gate.fill("1234");
+  await gate.press("Enter");
+  await page.getByRole("option", { name: /middle note/ }).click();
+  await page.getByTestId("edit").click();
+  await expect(page.getByTestId("edit-text")).toHaveValue("middle note");
+
+  // Locked while still hidden, before any summon.
+  await page.evaluate(() => window.__movoE2E.hideOverlay());
+  await expect(gate).toBeVisible();
+  await expect(page.getByTestId("edit-text")).toHaveCount(0);
+  await expect(page.getByRole("option")).toHaveCount(0);
+  await page.evaluate(() => window.__movoE2E.showOverlay());
+  await expect(gate).toBeFocused();
+  await gate.fill("1234");
+  await gate.press("Enter");
+  await expect(page.locator('[id^="clip-"]').first()).toBeAttached();
+});
+
 test("empty history, no matches, a filter, and a search failure are different states", async ({ page }) => {
   await openHistory(page, []);
   await expect(page.getByRole("status")).toContainText("还没有复制过内容");
@@ -559,6 +590,54 @@ test("the text expander switch is offered on Windows and saved", async ({ page }
   await expect.poll(async () => (await readDb(page)).config.expander_enabled).toBe(true);
 });
 
+test("the source filter shows each app's icon, or its first letter when there is none", async ({ page }) => {
+  await openHistory(page, [
+    ...history(),
+    item({ id: "web", preview_text: "from the browser", source_app: "chrome.exe" }),
+    item({ id: "snip", preview_text: "standup notes", source_app: "snippet", label: "work" }),
+  ]);
+  await page.getByTestId("source-filter").getByRole("combobox").click();
+  const menu = page.locator('[role="listbox"][data-state="open"]');
+  await expect(menu.getByRole("option", { name: "Code" }).getByTestId("source-icon")).toBeVisible();
+  await expect(menu.getByRole("option", { name: "chrome" }).locator(".appLetter")).toHaveText("C");
+  await expect(menu.getByRole("option", { name: "work" })).toBeVisible();
+  await menu.getByRole("option", { name: "Code" }).click();
+  await expect(page.getByTestId("source-filter").getByRole("combobox").getByTestId("source-icon")).toBeVisible();
+  await expect(page.getByRole("option", { name: /from the browser/ })).toHaveCount(0);
+});
+
+test("AI providers fill in the address, and models come from the provider once a key is saved", async ({ page }) => {
+  await openHistory(page, history());
+  await page.evaluate(() => {
+    window.__movoE2E.aiModels["https://api.deepseek.com"] = ["deepseek-flash", "deepseek-v4-pro"];
+  });
+  await openSettingsSection(page, "AI");
+  const deepseek = page.getByTestId("ai-provider-deepseek");
+  await deepseek.click();
+  await expect(deepseek).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("textbox", { name: "接口地址" })).toHaveValue("https://api.deepseek.com");
+  await expect.poll(async () => (await readDb(page)).config.ai_base_url).toBe("https://api.deepseek.com");
+
+  // No key yet: the model is typed.
+  await expect(page.getByRole("textbox", { name: "模型" })).toBeVisible();
+  await page.getByTestId("ai-key").fill("sk-test");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+
+  const picker = page.getByRole("combobox", { name: "模型" });
+  await picker.click();
+  await page.getByRole("listbox", { name: "模型" }).getByRole("option", { name: "deepseek-flash" }).click();
+  await expect.poll(async () => (await readDb(page)).config.ai_model).toBe("deepseek-flash");
+
+  // A provider whose list can't be loaded falls back to typing, and says why.
+  await page.getByTestId("ai-provider-ollama").click();
+  await expect(page.getByTestId("ai-models-error")).toContainText("没能获取模型列表");
+  await expect(page.getByRole("textbox", { name: "模型" })).toHaveValue("");
+
+  await page.getByTestId("ai-provider-custom").click();
+  await expect(page.getByTestId("ai-provider-custom")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("textbox", { name: "接口地址" })).toBeFocused();
+});
+
 declare global {
   interface Window {
     __movoE2E: {
@@ -573,6 +652,13 @@ declare global {
       texts: string[];
       queued: string[];
       openedPaths: string[];
+      appIcons: Record<string, string>;
+      aiModels: Record<string, string[]>;
+      aiModelDelays: Record<string, number>;
+      aiModelCalls: { url: string; key: string | null }[];
+      failNextConfig: boolean;
+      searches: { query: string; limit: number }[];
+      iconFound: (app: string, url: string) => void;
       aiCalls: { id: string; action: string; prompt: string | null }[];
       aiReply: string | null;
       failNextAi: string | null;
@@ -597,6 +683,179 @@ test("secrets stay masked on screen until revealed, and paste still sends the re
   await expect(page.locator(".detailBody", { hasText: key })).toBeVisible();
   await page.getByTestId("paste").click();
   await expect.poll(() => pastes(page)).toEqual(["secret"]);
+});
+
+test("a revealed secret is masked again once the window has been hidden", async ({ page }) => {
+  const key = "sk-live-51Hf8aKJ2kLm9QpR7sT4uV6wX8yZ0aB2cD4eF6gH";
+  await openHistory(page, [item({ id: "secret", preview_text: key, is_sensitive: true, secret_kind: "key" })]);
+  await page.getByTestId("reveal").click();
+  await expect(page.locator(".detailBody")).toHaveText(key);
+  await page.evaluate(() => window.__movoE2E.hideOverlay());
+  await expect(page.getByText(key)).toHaveCount(0);
+  await page.evaluate(() => window.__movoE2E.showOverlay());
+  await expect(page.locator(".detailBody .maskedText")).toBeVisible();
+  await expect(page.getByText(key)).toHaveCount(0);
+});
+
+test("an app's icon replaces its letter once the backend finds it", async ({ page }) => {
+  await openHistory(page, [...history(), item({ id: "web", preview_text: "from the browser", source_app: "chrome.exe" })]);
+  await page.getByTestId("source-filter").getByRole("combobox").click();
+  const chrome = page.locator('[role="listbox"][data-state="open"]').getByRole("option", { name: "chrome" });
+  await expect(chrome.locator(".appLetter")).toBeVisible();
+  await page.evaluate(() => window.__movoE2E.iconFound("chrome.exe", window.__movoE2E.appIcons["Code.exe"]));
+  await expect(chrome.getByTestId("source-icon")).toBeVisible();
+});
+
+test("a filter with few matches is answered by one page, even from a long history", async ({ page }) => {
+  const now = Date.now();
+  const many = Array.from({ length: 900 }, (_, i) =>
+    item({ id: `n${i}`, preview_text: `entry ${i}`, updated_at: now - i * 1000 }),
+  );
+  many.push(item({ id: "file", kind: "files", preview_text: "C:\\docs\\oldest.pdf", source_app: "explorer.exe", updated_at: now - 9_000_000 }));
+  await page.addInitScript((db) => {
+    localStorage.setItem("movo-e2e-db", db);
+    localStorage.setItem("movo-lang", "zh");
+  }, JSON.stringify({ items: many, config: { hotkey: null, excluded_apps: [], max_items: null, retention_days: null } }));
+  await page.goto("/");
+  await expect(page.getByRole("option")).toHaveCount(200);
+  await page.evaluate(() => {
+    window.__movoE2E.searches = [];
+  });
+  await page.getByRole("button", { name: "文件", exact: true }).click();
+  await expect(page.getByRole("option")).toHaveText([/oldest\.pdf/]);
+  // Give a runaway loop time to show itself.
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => window.__movoE2E.searches.map((s) => s.limit))).toEqual([200]);
+  // An app whose only item is past the first page is still offered.
+  await page.getByTestId("source-filter").getByRole("combobox").click();
+  await expect(page.locator('[role="listbox"][data-state="open"]').getByRole("option", { name: "explorer" })).toBeVisible();
+});
+
+const DEEPSEEK = "https://api.deepseek.com";
+const OPENROUTER = "https://openrouter.ai/api/v1";
+
+async function saveAiKey(page: Page, key: string) {
+  await page.getByTestId("ai-key").fill(key);
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByTestId("ai-key")).toHaveValue("");
+}
+
+test("an API key is only used for the provider it was saved for", async ({ page }) => {
+  await openHistory(page, history());
+  await openSettingsSection(page, "AI");
+  await page.getByTestId("ai-provider-openai").click();
+  await saveAiKey(page, "sk-openai");
+  await expect(page.getByText("已保存", { exact: true })).toBeVisible();
+
+  // A key still being typed does not follow to the next provider either.
+  await page.getByTestId("ai-key").fill("half-typed");
+  await page.getByTestId("ai-provider-deepseek").click();
+  await expect(page.getByTestId("ai-key")).toHaveValue("");
+  await expect(page.getByText("已保存", { exact: true })).toHaveCount(0);
+  await page.getByTestId("ai-provider-openai").click();
+  await expect(page.getByText("已保存", { exact: true })).toBeVisible();
+  const calls = await page.evaluate(() => window.__movoE2E.aiModelCalls);
+  expect(new Set(calls.map((c) => c.url))).toEqual(new Set(["https://api.openai.com/v1"]));
+});
+
+test("a slow model list never replaces the current provider's", async ({ page }) => {
+  await openHistory(page, history());
+  await page.evaluate(
+    ([slow, fast]) => {
+      window.__movoE2E.aiModels[slow] = ["router-model"];
+      window.__movoE2E.aiModels[fast] = ["deepseek-flash"];
+    },
+    [OPENROUTER, DEEPSEEK],
+  );
+  await openSettingsSection(page, "AI");
+  await page.getByTestId("ai-provider-deepseek").click();
+  await saveAiKey(page, "sk-deepseek");
+  await page.getByTestId("ai-provider-openrouter").click();
+  await saveAiKey(page, "sk-router");
+  await expect(page.getByRole("combobox", { name: "模型" })).toBeVisible();
+  await page.getByTestId("ai-provider-deepseek").click();
+  await expect(page.getByRole("combobox", { name: "模型" })).toBeVisible();
+  await page.evaluate((slow) => {
+    window.__movoE2E.aiModelDelays[slow] = 600;
+    window.__movoE2E.aiModelCalls = [];
+  }, OPENROUTER);
+
+  await page.getByTestId("ai-provider-openrouter").click();
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.aiModelCalls.length)).toBe(1);
+  await page.getByTestId("ai-provider-deepseek").click();
+  await page.waitForTimeout(900);
+  await page.getByRole("combobox", { name: "模型" }).click();
+  await expect(page.getByRole("listbox", { name: "模型" }).getByRole("option")).toHaveText(["deepseek-flash"]);
+});
+
+test("a corrected key reloads the models, and typing a model survives the list arriving", async ({ page }) => {
+  await openHistory(page, history());
+  await openSettingsSection(page, "AI");
+  await page.getByTestId("ai-provider-deepseek").click();
+  await saveAiKey(page, "sk-typo");
+  await expect(page.getByTestId("ai-models-error")).toBeVisible();
+
+  await page.evaluate((url) => {
+    window.__movoE2E.aiModels[url] = ["deepseek-flash"];
+    window.__movoE2E.aiModelDelays[url] = 500;
+  }, DEEPSEEK);
+  await saveAiKey(page, "sk-right");
+  await expect(page.getByTestId("ai-models-error")).toHaveCount(0);
+  const field = page.getByTestId("ai-model");
+  await field.pressSequentially("my-");
+  await page.waitForTimeout(800);
+  await expect(field).toBeFocused();
+  await field.pressSequentially("model");
+  await field.press("Tab");
+  await expect.poll(async () => (await readDb(page)).config.ai_model).toBe("my-model");
+  await expect(page.getByRole("combobox", { name: "模型" })).toHaveValue("my-model");
+});
+
+test("the model picker takes unlisted names, and Escape or Tab closes only its menu", async ({ page }) => {
+  await openHistory(page, history());
+  await page.evaluate((url) => {
+    window.__movoE2E.aiModels[url] = ["deepseek-flash", "deepseek-v4-pro"];
+  }, DEEPSEEK);
+  await openSettingsSection(page, "AI");
+  await page.getByTestId("ai-provider-deepseek").click();
+  await saveAiKey(page, "sk-test");
+  const picker = page.getByRole("combobox", { name: "模型" });
+  const menu = page.getByRole("listbox", { name: "模型" });
+  await picker.click();
+  await expect(menu).toBeVisible();
+  await picker.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByTestId("ai-provider-deepseek")).toBeVisible();
+
+  await picker.fill("ep-2026-custom");
+  await expect(menu.getByRole("option")).toHaveText(["使用“ep-2026-custom”"]);
+  await picker.press("Enter");
+  await expect.poll(async () => (await readDb(page)).config.ai_model).toBe("ep-2026-custom");
+
+  await picker.press("ArrowDown");
+  await expect(menu).toBeVisible();
+  await picker.press("Tab"); // the clear button, still part of the picker
+  await page.keyboard.press("Tab");
+  await expect(menu).toHaveCount(0);
+});
+
+test("a provider that could not be saved keeps the old provider's models", async ({ page }) => {
+  await openHistory(page, history());
+  await page.evaluate((url) => {
+    window.__movoE2E.aiModels[url] = ["deepseek-flash"];
+    window.__movoE2E.aiModels["http://localhost:11434/v1"] = ["llama"];
+  }, DEEPSEEK);
+  await openSettingsSection(page, "AI");
+  await page.getByTestId("ai-provider-deepseek").click();
+  await saveAiKey(page, "sk-test");
+  await expect(page.getByRole("combobox", { name: "模型" })).toBeVisible();
+  await page.evaluate(() => {
+    window.__movoE2E.failNextConfig = true;
+  });
+  await page.getByTestId("ai-provider-ollama").click();
+  await expect(page.getByTestId("ai-provider-deepseek")).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("combobox", { name: "模型" }).click();
+  await expect(page.getByRole("listbox", { name: "模型" }).getByRole("option")).toHaveText(["deepseek-flash"]);
 });
 
 test("favorites toggle combines with the type filters", async ({ page }) => {
@@ -681,6 +940,8 @@ test("code reads in a monospace block and JSON opens formatted", async ({ page }
     item({ id: "code", preview_text: "const a = 1;\nif (a) {\n  run();\n}", updated_at: now - 1000 }),
     item({ id: "json", preview_text: '{"name":"movo","n":1}', updated_at: now - 2000 }),
     item({ id: "prose", preview_text: "Thanks!\n\nBest,\nAlex", updated_at: now - 3000 }),
+    item({ id: "if", preview_text: "If you are free tomorrow, call me.\nfor example at noon", updated_at: now - 4000 }),
+    item({ id: "py", preview_text: "import os\nfor f in os.listdir():\n    print(f)", updated_at: now - 5000 }),
   ]);
   await page.getByRole("option", { name: /const a/ }).click();
   await expect(page.locator(".detailBody .codeBlock")).toContainText("if (a) {");
@@ -690,6 +951,11 @@ test("code reads in a monospace block and JSON opens formatted", async ({ page }
   await expect(page.locator(".detailBody .codeBlock", { hasText: '{"name":"movo","n":1}' })).toBeVisible();
   await page.getByRole("option", { name: /Thanks/ }).click();
   await expect(page.locator(".detail .detailBody", { hasText: "Thanks!" }).locator(".codeBlock")).toHaveCount(0);
+  await page.getByRole("option", { name: /If you are free/ }).click();
+  await expect(page.locator(".detail .detailBody", { hasText: "If you are free" })).toBeVisible();
+  await expect(page.locator(".detail .detailBody", { hasText: "If you are free" }).locator(".codeBlock")).toHaveCount(0);
+  await page.getByRole("option", { name: /import os/ }).click();
+  await expect(page.locator(".detailBody .codeBlock", { hasText: "import os" })).toBeVisible();
 });
 
 test("search words are marked in the rows and the detail", async ({ page }) => {

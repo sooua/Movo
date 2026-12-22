@@ -8,14 +8,14 @@ mod expander;
 mod pairing;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
 use base64::Engine;
 use config::{Config, Settings};
 use movo_clipboard::{ClipItem, Sensitivity, Watcher};
-use movo_store::{Record, Store};
+use movo_store::{ItemFilter, Record, Sources, Store};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -149,16 +149,24 @@ fn list_items(limit: Option<u32>, store: State<Arc<Store>>) -> Result<Vec<Record
     store.list(limit.unwrap_or(200)).map_err(|e| e.to_string())
 }
 
-/// Full-text search over history (FTS5). Blank query returns the full list.
+/// Full-text search over history (FTS5), narrowed by the list's filters. Blank
+/// query returns the full list.
 #[tauri::command]
 fn search_items(
     query: String,
     limit: Option<u32>,
+    filter: Option<ItemFilter>,
     store: State<Arc<Store>>,
 ) -> Result<Vec<Record>, String> {
     store
-        .search(&query, limit.unwrap_or(200))
+        .search_filtered(&query, &filter.unwrap_or_default(), limit.unwrap_or(200))
         .map_err(|e| e.to_string())
+}
+
+/// The apps and groups history can be narrowed to.
+#[tauri::command]
+fn item_sources(store: State<Arc<Store>>) -> Result<Sources, String> {
+    store.sources().map_err(|e| e.to_string())
 }
 
 /// Copy an item's text, hide the overlay, then simulate the paste keystroke
@@ -175,6 +183,7 @@ fn paste_item(
     place_on_clipboard(&id, &store, plain.unwrap_or(false))?;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
+        let _ = win.emit("overlay-hidden", ());
     }
     Ok(send_paste_keystroke())
 }
@@ -266,9 +275,16 @@ fn open_url(url: String) -> Result<(), String> {
 
 /// Open a copied file with its default app, or show it selected in its folder.
 /// Only absolute paths that exist on this machine are opened (an item synced
-/// from another device can name a path that is not here).
+/// from another device can name a path that is not here). Runs off the main
+/// thread: checking a path on an unreachable network share can block for long.
 #[tauri::command]
-fn open_path(path: String, reveal: bool) -> Result<(), String> {
+async fn open_path(path: String, reveal: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_path_blocking(&path, reveal))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn open_path_blocking(path: &str, reveal: bool) -> Result<(), String> {
     let p = std::path::Path::new(path.trim());
     if !p.is_absolute() || !p.exists() {
         return Err("file_missing".into());
@@ -313,16 +329,25 @@ struct DragPayload {
     icon: String,
 }
 
+/// Runs off the main thread, like [`open_path`]: the files may be on an
+/// unreachable network share.
 #[tauri::command]
-fn drag_payload(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> Result<DragPayload, String> {
-    let dir = drag_dir(&app)?;
+async fn drag_payload(id: String, app: tauri::AppHandle, store: State<'_, Arc<Store>>) -> Result<DragPayload, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || drag_payload_blocking(&id, &app, &store))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn drag_payload_blocking(id: &str, app: &tauri::AppHandle, store: &Store) -> Result<DragPayload, String> {
+    let dir = drag_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let app_icon = dir.join("icon.png");
     if !app_icon.exists() {
         std::fs::write(&app_icon, include_bytes!("../icons/64x64.png")).map_err(|e| e.to_string())?;
     }
     let path_str = |p: &std::path::Path| p.to_string_lossy().to_string();
-    if let Some(files) = store.files(&id).map_err(|e| e.to_string())? {
+    if let Some(files) = store.files(id).map_err(|e| e.to_string())? {
         let paths: Vec<String> = files
             .into_iter()
             .filter(|p| std::path::Path::new(p).exists())
@@ -332,7 +357,7 @@ fn drag_payload(id: String, app: tauri::AppHandle, store: State<Arc<Store>>) -> 
         }
         return Ok(DragPayload { paths, icon: path_str(&app_icon) });
     }
-    if let Some(png) = store.image_png(&id).map_err(|e| e.to_string())? {
+    if let Some(png) = store.image_png(id).map_err(|e| e.to_string())? {
         let short: String = id.chars().take(8).collect();
         let file = dir.join(format!("movo-{short}.png"));
         std::fs::write(&file, &png).map_err(|e| e.to_string())?;
@@ -524,16 +549,17 @@ fn set_abbrev(
     Ok(())
 }
 
-/// Whether an AI API key is saved (the key itself never leaves the backend).
+/// Whether an API key is saved for this AI address (the key itself never
+/// leaves the backend).
 #[tauri::command]
-fn ai_key_set() -> bool {
-    ai::key_is_set()
+fn ai_key_set(base_url: String) -> bool {
+    ai::key_is_set(&base_url)
 }
 
-/// Save the AI API key in the OS keychain; blank removes it.
+/// Save the API key for an AI address in the OS keychain; blank removes it.
 #[tauri::command]
-fn set_ai_key(key: String) -> Result<(), String> {
-    ai::set_key(&key)
+fn set_ai_key(base_url: String, key: String) -> Result<(), String> {
+    ai::set_key(&base_url, &key)
 }
 
 /// Run an AI action on an item and return the result text. Sensitive items
@@ -559,6 +585,12 @@ async fn ai_run(
     let instruction = ai::instruction(&action, prompt.as_deref(), &lang)?;
     let cfg = settings.get();
     ai::complete(&cfg.ai_base_url, &cfg.ai_model, &instruction, &text).await
+}
+
+/// Model ids the AI endpoint offers, for the model picker.
+#[tauri::command]
+async fn ai_models(base_url: String) -> Result<Vec<String>, String> {
+    ai::models(&base_url).await
 }
 
 #[derive(serde::Serialize)]
@@ -679,6 +711,53 @@ fn image_data(id: String, store: State<Arc<Store>>) -> Result<Option<String>, St
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         format!("data:image/png;base64,{b64}")
     }))
+}
+
+/// Apps whose icon could not be found this session (not running, elevated,
+/// or not an app at all), so they are not looked up again on every call.
+static ICON_MISSES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// A source app's icon PNG: cached in the store, else extracted from the
+/// running app and cached. `retry` looks again for an app missed earlier: it
+/// was just copied from, so it is running now.
+fn ensure_app_icon(store: &Store, app: &str, retry: bool) -> Option<Vec<u8>> {
+    if let Ok(Some(png)) = store.app_icon(app) {
+        return Some(png);
+    }
+    let mut misses = ICON_MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    let misses = misses.get_or_insert_with(HashSet::new);
+    if !retry && misses.contains(app) {
+        return None;
+    }
+    match movo_clipboard::app_icon_png(app) {
+        Some(png) => {
+            let _ = store.set_app_icon(app, &png);
+            misses.remove(app);
+            Some(png)
+        }
+        None => {
+            misses.insert(app.to_string());
+            None
+        }
+    }
+}
+
+/// Icons for the source filter, as data URLs keyed by app. Apps without one
+/// are left out and the UI shows a letter instead.
+#[tauri::command]
+async fn app_icons(apps: Vec<String>, store: State<'_, Arc<Store>>) -> Result<HashMap<String, String>, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        apps.into_iter()
+            .filter_map(|app| {
+                let png = ensure_app_icon(&store, &app, false)?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+                Some((app, format!("data:image/png;base64,{b64}")))
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Current user settings (hotkey + extra exclusions).
@@ -821,16 +900,26 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// Show + focus the overlay. Every way of summoning it goes through here: the
+/// frontend re-locks on `overlay-shown` when a PIN is set. A window that is
+/// already up is only focused, so what the user is doing in it stays.
+fn show_overlay(win: &WebviewWindow) {
+    let was_visible = matches!(win.is_visible(), Ok(true));
+    let _ = win.show();
+    let _ = win.set_focus();
+    if !was_visible {
+        // Tell the frontend to refresh + focus its search box on each summon.
+        let _ = win.emit("overlay-shown", ());
+    }
+}
+
 /// Show + focus the overlay, or hide it if already visible (hotkey toggle).
 fn toggle_overlay(win: &WebviewWindow) {
     if matches!(win.is_visible(), Ok(true)) {
         let _ = win.hide();
         let _ = win.emit("overlay-hidden", ());
     } else {
-        let _ = win.show();
-        let _ = win.set_focus();
-        // Tell the frontend to refresh + focus its search box on each summon.
-        let _ = win.emit("overlay-shown", ());
+        show_overlay(win);
     }
 }
 
@@ -984,6 +1073,7 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let settings = Arc::new(Settings::load(&dir));
+            ai::migrate_key(&settings.get().ai_base_url);
             app.manage(settings.clone());
 
             // Runtime capture pause switch — shared with the watcher and toggled
@@ -1017,6 +1107,7 @@ pub fn run() {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
                         let _ = hide_win.hide();
+                        let _ = hide_win.emit("overlay-hidden", ());
                     }
                 });
             }
@@ -1046,8 +1137,7 @@ pub fn run() {
                     move |app, event| match event.id.as_ref() {
                         "show" => {
                             if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
+                                show_overlay(&win);
                             }
                         }
                         "pause" => {
@@ -1243,6 +1333,16 @@ pub fn run() {
                 };
                 match store.insert(&item, source.as_deref(), is_sensitive, secret_kind) {
                     Ok(rec) => {
+                        // Cache the source app's icon while it is still running.
+                        if let Some(app) = source.clone() {
+                            let (store, handle) = (store.clone(), handle.clone());
+                            std::thread::spawn(move || {
+                                let cached = matches!(store.app_icon(&app), Ok(Some(_)));
+                                if !cached && ensure_app_icon(&store, &app, true).is_some() {
+                                    let _ = handle.emit("app-icon", ());
+                                }
+                            });
+                        }
                         // Recognise text in new images off the watcher thread,
                         // then refresh the list once it's searchable.
                         if rec.has_image && rec.ocr_text.is_none() && watch_settings.get().ocr_enabled {
@@ -1287,6 +1387,9 @@ pub fn run() {
             set_label,
             open_url,
             open_path,
+            app_icons,
+            item_sources,
+            ai_models,
             drag_payload,
             start_paste_queue,
             cancel_paste_queue,

@@ -239,7 +239,17 @@ function ItemDetail({ item, tr, actions, pasteBusy, platform, terms }: DetailPro
 }
 
 /** The selected item in full, with its actions. A new selection crossfades in. */
-export function Detail({ item, hint = true, ...props }: DetailProps & { item: Item | undefined; hint?: boolean }) {
+export function Detail({
+  item,
+  hint = true,
+  summon,
+  ...props
+}: DetailProps & {
+  item: Item | undefined;
+  hint?: boolean;
+  /** Changes each time the window is shown or hidden, which masks a revealed secret again. */
+  summon: number;
+}) {
   const { tr } = props;
   const reduce = useReducedMotion();
   return (
@@ -253,7 +263,7 @@ export function Detail({ item, hint = true, ...props }: DetailProps & { item: It
           exit={{ opacity: 0, transition: { duration: motionTokens.duration.instant } }}
           transition={{ duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] }}
         >
-          <ItemDetail item={item} {...props} />
+          <ItemDetail key={summon} item={item} {...props} />
         </motion.div>
       ) : (
         <motion.div

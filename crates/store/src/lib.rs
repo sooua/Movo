@@ -53,6 +53,29 @@ pub struct Record {
     pub abbrev: String,
 }
 
+/// What a history query is narrowed to; the default matches everything.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ItemFilter {
+    pub kind: Option<String>,
+    pub sensitive: bool,
+    pub favorite: bool,
+    pub source_app: Option<String>,
+    pub label: Option<String>,
+}
+
+/// The distinct source apps and labels of live items, sorted.
+#[derive(Debug, Clone, Serialize)]
+pub struct Sources {
+    pub apps: Vec<String>,
+    pub labels: Vec<String>,
+}
+
+/// SQL for an [`ItemFilter`], bound as ?1..?5 by both history queries.
+const FILTER_SQL: &str = "(?1 IS NULL OR i.kind = ?1) AND (?2 = 0 OR i.is_sensitive = 1) \
+     AND (?3 = 0 OR i.is_favorite = 1) AND (?4 IS NULL OR i.source_app = ?4) \
+     AND (?5 IS NULL OR i.label = ?5)";
+
 /// A paired device on the allowlist (phase 5). `recipient` is the device's age
 /// X25519 public key (`age1…`) that the group key is wrapped to; `endpoint_id`
 /// is its durable iroh node id (dialed for sync); `name` is a UI label.
@@ -212,8 +235,14 @@ impl Store {
     /// [`list`] when `query` has no searchable tokens. Favorites float, then
     /// most-recent-first — same ordering as [`list`].
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Record>> {
+        self.search_filtered(query, &ItemFilter::default(), limit)
+    }
+
+    /// [`search`](Self::search) within the items a filter lets through, so
+    /// `limit` counts matching rows.
+    pub fn search_filtered(&self, query: &str, filter: &ItemFilter, limit: u32) -> Result<Vec<Record>> {
         let Some(match_query) = fts_query(query) else {
-            return self.list(limit);
+            return self.list_filtered(filter, limit);
         };
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
@@ -222,11 +251,14 @@ impl Store {
              FROM clipboard_fts f \
              JOIN clipboard_items i ON i.id = f.item_id \
              JOIN clipboard_content c ON c.item_id = i.id \
-             WHERE f.body MATCH ?1 AND i.is_deleted = 0 \
-             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?2"
+             WHERE f.body MATCH ?7 AND i.is_deleted = 0 AND {FILTER_SQL} \
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?6"
         ))?;
         let rows = stmt
-            .query_map(params![match_query, limit], row_to_record)?
+            .query_map(
+                params![filter.kind, filter.sensitive, filter.favorite, filter.source_app, filter.label, limit, match_query],
+                row_to_record,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -250,18 +282,46 @@ impl Store {
 
     /// Most-recent-first history, favorites floated to the top.
     pub fn list(&self, limit: u32) -> Result<Vec<Record>> {
+        self.list_filtered(&ItemFilter::default(), limit)
+    }
+
+    fn list_filtered(&self, filter: &ItemFilter, limit: u32) -> Result<Vec<Record>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             &format!(
             "SELECT {RECORD_COLS} \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
-             WHERE i.is_deleted = 0 \
-             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?1"
+             WHERE i.is_deleted = 0 AND {FILTER_SQL} \
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?6"
         ))?;
         let rows = stmt
-            .query_map(params![limit], row_to_record)?
+            .query_map(
+                params![filter.kind, filter.sensitive, filter.favorite, filter.source_app, filter.label, limit],
+                row_to_record,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The source apps (snippets aside) and labels live items carry.
+    pub fn sources(&self) -> Result<Sources> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let distinct = |sql: &str| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        Ok(Sources {
+            apps: distinct(
+                "SELECT DISTINCT source_app FROM clipboard_items \
+                 WHERE is_deleted = 0 AND source_app IS NOT NULL AND source_app NOT IN ('', 'snippet') \
+                 ORDER BY source_app",
+            )?,
+            labels: distinct(
+                "SELECT DISTINCT label FROM clipboard_items \
+                 WHERE is_deleted = 0 AND label != '' ORDER BY label",
+            )?,
+        })
     }
 
     /// Raw PNG bytes for an image item, if any.
@@ -748,6 +808,25 @@ impl Store {
         Ok(r)
     }
 
+    /// The cached icon of a source app, if one was saved.
+    pub fn app_icon(&self, app: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row("SELECT png FROM app_icons WHERE app = ?1", params![app], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Save (or replace) the icon of a source app.
+    pub fn set_app_icon(&self, app: &str, png: &[u8]) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO app_icons (app, png) VALUES (?1, ?2) \
+             ON CONFLICT(app) DO UPDATE SET png = excluded.png",
+            params![app, png],
+        )?;
+        Ok(())
+    }
+
     /// The device allowlist, oldest-first.
     pub fn list_devices(&self) -> Result<Vec<DeviceRow>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -829,6 +908,11 @@ fn migrate(conn: &Connection) -> Result<String> {
             name        TEXT NOT NULL,
             endpoint_id TEXT NOT NULL DEFAULT '',
             added_at    INTEGER NOT NULL
+        );
+        -- Source-app icons (PNG) for the source filter. Local only, not synced.
+        CREATE TABLE IF NOT EXISTS app_icons (
+            app TEXT PRIMARY KEY,
+            png BLOB NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_items_active
             ON clipboard_items(is_deleted, is_favorite, updated_at);
@@ -1221,6 +1305,38 @@ mod tests {
             .unwrap();
         assert_eq!(r1.id, r2.id, "same content dedups to one row");
         assert_eq!(s.list(100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn filters_narrow_the_list_and_search_before_the_limit() {
+        let s = mem();
+        let add = |text: &str, app: &str, sensitive: bool| {
+            s.insert(&ClipItem::from_text(text).unwrap(), Some(app), sensitive, "").unwrap()
+        };
+        let old = add("note oldest", "Code.exe", false);
+        add("https://note.example", "chrome.exe", false);
+        add("note secret", "chrome.exe", true);
+        let gone = add("note gone", "gone.exe", false);
+        s.delete(&gone.id).unwrap();
+        s.set_label(&old.id, "work").unwrap();
+        s.toggle_favorite(&old.id).unwrap();
+
+        let app = |a: &str| ItemFilter { source_app: Some(a.into()), ..Default::default() };
+        for query in ["", "note"] {
+            let count = |f: ItemFilter| s.search_filtered(query, &f, 100).unwrap().len();
+            assert_eq!(count(ItemFilter::default()), 3);
+            assert_eq!(count(ItemFilter { kind: Some("url".into()), ..Default::default() }), 1);
+            assert_eq!(count(ItemFilter { sensitive: true, ..Default::default() }), 1);
+            assert_eq!(count(ItemFilter { favorite: true, ..Default::default() }), 1);
+            assert_eq!(count(ItemFilter { label: Some("work".into()), ..Default::default() }), 1);
+            assert_eq!(count(app("chrome.exe")), 2);
+            // The limit counts matches, not rows looked at.
+            assert_eq!(s.search_filtered(query, &app("chrome.exe"), 1).unwrap().len(), 1);
+        }
+
+        let sources = s.sources().unwrap();
+        assert_eq!(sources.apps, ["Code.exe", "chrome.exe"]);
+        assert_eq!(sources.labels, ["work"]);
     }
 
     #[test]
@@ -1831,6 +1947,15 @@ mod tests {
         s.meta_set("epoch", "1").unwrap();
         s.meta_set("epoch", "2").unwrap();
         assert_eq!(s.meta_get("epoch").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn app_icons_round_trip_and_replace() {
+        let s = mem();
+        assert_eq!(s.app_icon("Code.exe").unwrap(), None);
+        s.set_app_icon("Code.exe", b"one").unwrap();
+        s.set_app_icon("Code.exe", b"two").unwrap();
+        assert_eq!(s.app_icon("Code.exe").unwrap().as_deref(), Some(&b"two"[..]));
     }
 
     #[test]

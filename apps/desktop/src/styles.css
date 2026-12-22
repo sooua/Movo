@@ -1086,6 +1086,88 @@ textarea,
   gap: 8px;
 }
 
+/* AI provider presets: logo tiles, the active one outlined */
+.providerGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+.providerTile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+.providerTile:hover {
+  background: var(--hover);
+}
+.providerTile[aria-pressed="true"] {
+  border-color: var(--foreground);
+  background: var(--surface-muted);
+}
+.providerLogo {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+}
+.providerLogo > svg {
+  width: 24px;
+  height: 24px;
+}
+.providerName {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.providerTile[aria-pressed="true"] .providerName {
+  color: var(--foreground);
+}
+
+@media (max-width: 760px) {
+  .providerGrid {
+    grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+    gap: 6px;
+  }
+  .providerTile {
+    gap: 4px;
+    padding: 8px 4px 6px;
+  }
+  .providerLogo,
+  .providerLogo > svg {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+/* Source app without an icon: its first letter in a small tile */
+.appLetter {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  place-items: center;
+  border-radius: 5px;
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
 /* Error under a field the component itself doesn't report */
 .fieldError {
   margin: -4px 0 0;

@@ -18,14 +18,18 @@ export interface Smart {
   code?: boolean;
 }
 
+/** Shapes prose doesn't take: line endings, indents, arrows, imports, SQL. */
 const CODE_LINE =
-  /[;{}]\s*$|^\s{2,}\S|=>|^\s*(import|export|const|let|var|function|def|class|return|if|for|while|fn|pub|use|package|public|private|SELECT|FROM|WHERE|#include)\b/i;
+  /[;{}]\s*$|^\s{2,}\S|=>|^\s*(#include\b|import [\w.]+$|from \S+ import\b|package [\w.]+$|(SELECT|FROM|WHERE)\s)/;
+/** Keywords that are also English words only count next to code punctuation. */
+const KEYWORD_LINE =
+  /^\s*(import|export|const|let|var|function|def|class|return|if|for|while|fn|pub|use|public|private)\b.*([=(){}[\];]|::|:\s*$)/;
 
 /** Most non-blank lines read like code. A single line never counts. */
 export function looksLikeCode(text: string): boolean {
   const lines = text.split("\n").filter((l) => l.trim());
   if (lines.length < 2) return false;
-  return lines.filter((l) => CODE_LINE.test(l)).length / lines.length >= 0.5;
+  return lines.filter((l) => CODE_LINE.test(l) || KEYWORD_LINE.test(l)).length / lines.length >= 0.5;
 }
 
 export function analyze(item: Item): Smart {
