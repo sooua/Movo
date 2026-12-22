@@ -61,7 +61,8 @@ interface DB {
   autostart: boolean;
   devices: DeviceRow[];
   activeHotkey: string;
-  aiKey: string;
+  /** API keys by the origin they were saved for. */
+  aiKeys: Record<string, string>;
   backupPassword: string;
   backups: BackupFile[];
   backupLast: number | null;
@@ -78,7 +79,7 @@ function blank(): DB {
     autostart: false,
     devices: [],
     activeHotkey: "CommandOrControl+Alt+H",
-    aiKey: "",
+    aiKeys: {},
     backupPassword: "",
     backups: [],
     backupLast: null,
@@ -116,9 +117,22 @@ export const e2e = {
   pasteDelayMs: 0,
   searchDelayMs: 0,
   failNextHotkey: false,
-  /** AI requests made, and the reply (or error code) the next one gets. */
   /** Files opened or revealed: "open:<path>" or "reveal:<path>". */
   openedPaths: [] as string[],
+  /** Source-app icons the backend can find (data URLs by app id). */
+  appIcons: {
+    "Code.exe": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  } as Record<string, string>,
+  /** Model lists by API address; any other address fails like an unreachable server. */
+  aiModels: {} as Record<string, string[]>,
+  /** Milliseconds a model list takes, by API address. */
+  aiModelDelays: {} as Record<string, number>,
+  /** Model list requests made, with the key each one carried. */
+  aiModelCalls: [] as { url: string; key: string | null }[],
+  failNextConfig: false,
+  /** Every search the UI made. */
+  searches: [] as { query: string; limit: number }[],
+  /** AI requests made, and the reply (or error code) the next one gets. */
   aiCalls: [] as { id: string; action: string; prompt: string | null }[],
   aiReply: null as string | null,
   failNextAi: null as string | null,
@@ -132,6 +146,11 @@ export const e2e = {
   showOverlay() {
     overlayHidden = false;
     emit("overlay-shown");
+  },
+  /** The backend found an app's icon after the list was loaded. */
+  iconFound(app: string, url: string) {
+    e2e.appIcons[app] = url;
+    emit("app-icon");
   },
 };
 
@@ -159,9 +178,25 @@ function byRecency(a: Item, b: Item): number {
   return b.updated_at - a.updated_at;
 }
 
-function search(query: string, limit: number): Item[] {
+interface ItemFilter {
+  kind: string | null;
+  sensitive: boolean;
+  favorite: boolean;
+  source_app: string | null;
+  label: string | null;
+}
+
+function search(query: string, limit: number, f?: ItemFilter): Item[] {
   const q = query.trim().toLowerCase();
-  let rows = activeItems();
+  let rows = activeItems().filter(
+    (it) =>
+      !f ||
+      ((f.kind === null || it.kind === f.kind) &&
+        (!f.sensitive || it.is_sensitive) &&
+        (!f.favorite || it.is_favorite) &&
+        (f.source_app === null || it.source_app === f.source_app) &&
+        (f.label === null || it.label === f.label)),
+  );
   if (q) {
     rows = rows.filter((it) => {
       const hay = `${it.preview_text}\n${it.plain_text ?? ""}`.toLowerCase();
@@ -219,6 +254,8 @@ function enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
 }
 
 export async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  // Model lists come from the network: they overlap and can finish out of order.
+  if (cmd === "ai_models") return (await invokeNow(cmd, args)) as T;
   return enqueue(() => invokeNow(cmd, args)) as Promise<T>;
 }
 
@@ -231,7 +268,8 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return (async () => {
         if (delay) await new Promise((r) => setTimeout(r, delay));
         if (e2e.failSearch) throw new Error("search unavailable");
-        return search(query, limit);
+        e2e.searches.push({ query, limit });
+        return search(query, limit, args.filter as ItemFilter | undefined);
       })();
     }
     case "list_items":
@@ -324,6 +362,27 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     case "open_url":
       return null;
+    case "app_icons":
+      return Object.fromEntries(
+        (args.apps as string[]).filter((a) => e2e.appIcons[a]).map((a) => [a, e2e.appIcons[a]]),
+      );
+    case "item_sources": {
+      const distinct = (values: (string | null | undefined)[]) => [...new Set(values.filter((v): v is string => !!v))].sort();
+      return {
+        apps: distinct(activeItems().map((it) => it.source_app)).filter((a) => a !== "snippet"),
+        labels: distinct(activeItems().map((it) => it.label)),
+      };
+    }
+    case "ai_models": {
+      const url = String(args.baseUrl);
+      e2e.aiModelCalls.push({ url, key: db.aiKeys[new URL(url).origin] ?? null });
+      return (async () => {
+        await new Promise((r) => setTimeout(r, e2e.aiModelDelays[url] ?? 0));
+        const list = e2e.aiModels[url];
+        if (!list) throw "HTTP 404: not found";
+        return list;
+      })();
+    }
     case "open_path": {
       const path = String(args.path);
       // Paths with "missing" in them stand for files that are gone.
@@ -341,9 +400,9 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     }
     case "ai_key_set":
-      return db.aiKey !== "";
+      return !!db.aiKeys[new URL(String(args.baseUrl)).origin];
     case "set_ai_key":
-      db.aiKey = String(args.key ?? "").trim();
+      db.aiKeys[new URL(String(args.baseUrl)).origin] = String(args.key ?? "").trim();
       save();
       return null;
     case "ai_run": {
@@ -443,6 +502,10 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
     case "get_config":
       return db.config;
     case "set_config": {
+      if (e2e.failNextConfig) {
+        e2e.failNextConfig = false;
+        throw new Error("disk full");
+      }
       const config = args.config as Config;
       db.config = {
         hotkey: config.hotkey ?? null,

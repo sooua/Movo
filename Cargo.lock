@@ -3466,6 +3466,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "clipboard-rs",
+ "image",
  "objc2 0.5.2",
  "objc2-app-kit 0.2.2",
  "regex",

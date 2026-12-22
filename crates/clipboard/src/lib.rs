@@ -3,6 +3,7 @@
 //! `arboard`; only the change counter is platform-specific.
 
 mod content;
+mod icon;
 mod ocr;
 mod platform;
 mod sensitive;
@@ -25,6 +26,7 @@ use clipboard_rs::{
 pub use content::{ClipItem, ClipKind};
 pub use ocr::recognize_text;
 pub use sensitive::{classify, Sensitivity};
+pub use icon::app_icon_png;
 pub use source::{foreground_app, is_excluded_source};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);

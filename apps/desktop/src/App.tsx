@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion, useReducedMotion, type HTMLMotionProps } from "motion/react";
+import { Hash, Layers } from "lucide-react";
 import { Alert } from "./components/arc/alert/alert";
 import { Button } from "./components/arc/button/button";
 import { Kbd } from "./components/arc/kbd/kbd";
@@ -27,14 +28,25 @@ import { Toast, type Notice } from "./ui/Toast";
 /** Rows fetched per page of history. */
 const PAGE = 200;
 
+/** The backend's form of the list filters (`ItemFilter` in the store). */
+function itemFilter(filter: Filter, favOnly: boolean, source: string) {
+  return {
+    kind: filter === "all" || filter === "sensitive" ? null : filter,
+    sensitive: filter === "sensitive",
+    favorite: favOnly,
+    source_app: source.startsWith("app:") ? source.slice(4) : null,
+    label: source.startsWith("group:") ? source.slice(6) : null,
+  };
+}
+
 type View = "history" | "settings" | "locked";
 
 export function App() {
   const reduce = useReducedMotion();
   const [items, setItems] = useState<Item[]>([]);
   const [query, setQuery] = useState("");
-  // The query the current `items` answer, and whether the last search worked.
-  const [resultQuery, setResultQuery] = useState("");
+  // The query and filters the current `items` answer, and whether the last search worked.
+  const [resultKey, setResultKey] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>("loading");
   const [filter, setFilter] = useState<Filter>("all");
   const [favOnly, setFavOnly] = useState(false);
@@ -44,6 +56,7 @@ export function App() {
   const [selected, setSelected] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [tick, setTick] = useState(0);
+  const [summon, setSummon] = useState(0);
   const [armPaste, setArmPaste] = useState(false);
   const [pasteBusy, setPasteBusy] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -52,7 +65,8 @@ export function App() {
   const [deviceCount, setDeviceCount] = useState(0);
   const [paused, setPaused] = useState(false);
   const [snippetOpen, setSnippetOpen] = useState(false);
-  const [locked, setLocked] = useState(false);
+  // null until the backend says whether a PIN is set: nothing is shown before that.
+  const [locked, setLocked] = useState<boolean | null>(null);
   const [needsAx, setNeedsAx] = useState(false);
   const [os, setOs] = useState("windows");
   const [source, setSource] = useState("all");
@@ -73,6 +87,10 @@ export function App() {
   // so Enter pastes the new first match.
   const selectedIdRef = useRef<string | null>(null);
   const queryRef = useRef(query);
+  // What the list is asked to show, and the last such request that was answered.
+  const viewKey = JSON.stringify([query, filter, favOnly, source]);
+  const viewKeyRef = useRef(viewKey);
+  const answeredKey = useRef(viewKey);
   const pasting = useRef(false);
   // Set when the overlay is dismissed or the query changes, so a search that
   // finishes afterwards cannot paste into the app that just took focus.
@@ -99,18 +117,20 @@ export function App() {
   useEffect(() => {
     const queryChanged = queryRef.current !== query;
     queryRef.current = query;
-    if (queryChanged) disarmPaste();
+    if (viewKeyRef.current !== viewKey) disarmPaste();
+    viewKeyRef.current = viewKey;
     let alive = true;
     const timer = window.setTimeout(
       async () => {
         try {
-          const rows = await invoke<Item[]>("search_items", { query, limit });
+          const rows = await invoke<Item[]>("search_items", { query, limit, filter: itemFilter(filter, favOnly, source) });
           if (!alive) return;
           setItems(rows);
-          setResultQuery(query);
+          setResultKey(viewKey);
           setPhase("ready");
-          if (queryChanged) {
-            // A new query means "find this", not "keep the row I hovered".
+          if (answeredKey.current !== viewKey) {
+            answeredKey.current = viewKey;
+            // A new query or filter means "find this", not "keep the row I hovered".
             selectedIdRef.current = null;
             setSelected(0);
           }
@@ -126,12 +146,15 @@ export function App() {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [query, tick, limit]);
+  }, [viewKey, tick, limit]);
 
   const refreshAi = () =>
     invoke<Config>("get_config")
       .then((c) => setAiReady(!!c.ai_base_url?.trim() && !!c.ai_model?.trim()))
       .catch(() => {});
+
+  // Locks when a PIN is set.
+  const relock = () => invoke<boolean>("pin_is_set").then(setLocked).catch(() => setLocked((l) => l ?? false));
 
   const refreshDevices = () =>
     invoke<DeviceRow[]>("list_devices").then((d) => setDeviceCount(d.length)).catch(() => {});
@@ -140,7 +163,7 @@ export function App() {
     refreshDevices();
     refreshAi();
     invoke<boolean>("get_paused").then(setPaused).catch(() => {});
-    invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
+    void relock();
     invoke<string>("platform").then(setOs).catch(() => {});
     const uns = [
       listen("clip-added", () => setTick((n) => n + 1)),
@@ -152,8 +175,10 @@ export function App() {
           return e.payload;
         });
       }),
+      listen("app-icon", () => setIconRev((n) => n + 1)),
       listen("overlay-shown", () => {
         disarmPaste();
+        setSummon((n) => n + 1);
         setQuery("");
         setFilter("all");
         setFavOnly(false);
@@ -163,76 +188,99 @@ export function App() {
         setSelected(0);
         selectedIdRef.current = null;
         setTick((n) => n + 1);
-        // Re-lock on every summon when a PIN is configured.
-        invoke<boolean>("pin_is_set").then(setLocked).catch(() => {});
+        // Already locked when it was hidden; this covers a hide that was missed.
+        void relock();
         searchRef.current?.focus();
       }),
-      listen("overlay-hidden", () => disarmPaste()),
+      listen("overlay-hidden", () => {
+        disarmPaste();
+        setSummon((n) => n + 1);
+        // Lock now, not on the next summon, so history never flashes by first.
+        void relock();
+      }),
     ];
     return () => uns.forEach((u) => u.then((f) => f()));
   }, []);
 
-  // Source filter options: the apps items came from, then snippet groups.
-  const groups = useMemo(() => [...new Set(items.map((it) => it.label).filter(Boolean))].sort(), [items]);
+  // Source filter options: the apps items came from, then snippet groups. They
+  // cover the whole history, not just the rows the current filter loaded.
+  const [{ apps, labels: groups }, setHistorySources] = useState<{ apps: string[]; labels: string[] }>({ apps: [], labels: [] });
+  useEffect(() => {
+    let alive = true;
+    invoke<{ apps: string[]; labels: string[] }>("item_sources")
+      .then((s) => alive && setHistorySources(s))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [tick]);
+  // Source-app icons (data URLs), fetched per new set of apps and when the
+  // backend finds one it was missing; apps without one show their first letter.
+  const [iconRev, setIconRev] = useState(0);
+  const [appIcons, setAppIcons] = useState<Record<string, string>>({});
+  const appKeys = apps.join("\n");
+  useEffect(() => {
+    if (!appKeys) return;
+    let alive = true;
+    invoke<Record<string, string>>("app_icons", { apps: appKeys.split("\n") })
+      .then((m) => alive && setAppIcons((prev) => ({ ...prev, ...m })))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [appKeys, iconRev]);
   const sources = useMemo(() => {
-    const apps = new Map<string, string>();
-    for (const it of items) {
-      const name = appName(it.source_app);
-      if (name && it.source_app) apps.set(it.source_app, name);
-    }
     return [
-      { value: "all", label: t(lang, "all_sources") },
-      ...[...apps].sort((a, b) => a[1].localeCompare(b[1])).map(([raw, name]) => ({ value: `app:${raw}`, label: name })),
-      ...groups.map((g) => ({ value: `group:${g}`, label: `# ${g}` })),
+      { value: "all", label: t(lang, "all_sources"), icon: <Layers size={16} strokeWidth={1.75} /> },
+      ...apps
+        .map((raw) => [raw, appName(raw) ?? raw])
+        .sort((a, b) => a[1].localeCompare(b[1]))
+        .map(([raw, name]) => ({
+          value: `app:${raw}`,
+          label: name,
+          icon: appIcons[raw] ? (
+            <img src={appIcons[raw]} alt="" data-testid="source-icon" />
+          ) : (
+            <span className="appLetter">{name.charAt(0).toUpperCase()}</span>
+          ),
+        })),
+      ...groups.map((g) => ({ value: `group:${g}`, label: g, icon: <Hash size={16} strokeWidth={1.75} /> })),
     ];
-  }, [items, groups, lang]);
-
-  const visible = useMemo(
-    () =>
-      items.filter((it) => {
-        if (source.startsWith("app:") && it.source_app !== source.slice(4)) return false;
-        if (source.startsWith("group:") && it.label !== source.slice(6)) return false;
-        if (favOnly && !it.is_favorite) return false;
-        if (filter === "sensitive") return it.is_sensitive;
-        if (filter !== "all") return it.kind === filter;
-        return true;
-      }),
-    [items, filter, favOnly, source],
-  );
+  }, [apps, groups, lang, appIcons]);
 
   // A new search or filter starts a fresh selection.
   useEffect(() => setMarked(new Set()), [query, filter, favOnly, source]);
 
   useEffect(() => {
-    if (selected >= visible.length) setSelected(Math.max(0, visible.length - 1));
-  }, [visible.length, selected]);
+    if (selected >= items.length) setSelected(Math.max(0, items.length - 1));
+  }, [items.length, selected]);
 
   // After a list refetch (e.g. a new clip captured while browsing), keep the
   // user's chosen item selected by id instead of letting the index slide.
   useEffect(() => {
     const id = selectedIdRef.current;
     if (id == null) return;
-    const idx = visible.findIndex((v) => v.id === id);
+    const idx = items.findIndex((v) => v.id === id);
     if (idx >= 0) setSelected(idx);
-  }, [visible]);
+  }, [items]);
 
   function pick(i: number) {
     setSelected(i);
-    selectedIdRef.current = visible[i]?.id ?? null;
+    selectedIdRef.current = items[i]?.id ?? null;
   }
 
   // Plain click selects one row; Ctrl/Cmd toggles a row into the selection;
   // Shift selects the range from the anchor.
   function rowClick(i: number, e: MouseEvent) {
-    const id = visible[i]?.id;
+    const id = items[i]?.id;
     if (!id) return;
     pick(i);
     if (e.shiftKey) {
       const [a, b] = [Math.min(anchorRef.current, i), Math.max(anchorRef.current, i)];
-      setMarked(new Set(visible.slice(a, b + 1).map((v) => v.id)));
+      setMarked(new Set(items.slice(a, b + 1).map((v) => v.id)));
     } else if (e.metaKey || e.ctrlKey) {
       // Read the anchor now: the updater runs later, after it has moved.
-      const anchorId = visible[anchorRef.current]?.id;
+      const anchorId = items[anchorRef.current]?.id;
       setMarked((prev) => {
         const next = new Set(prev);
         if (next.size === 0 && anchorId) next.add(anchorId);
@@ -247,7 +295,7 @@ export function App() {
     }
   }
 
-  const markedItems = visible.filter((it) => marked.has(it.id));
+  const markedItems = items.filter((it) => marked.has(it.id));
 
   function showNotice(next: Notice | null, ms = 2500) {
     setNotice(next);
@@ -258,7 +306,7 @@ export function App() {
     showNotice({ text });
   }
 
-  const resultsReady = phase === "ready" && query === resultQuery;
+  const resultsReady = phase === "ready" && viewKey === resultKey;
   // A full page came back, so there may be more behind it.
   const hasMore = resultsReady && items.length >= limit;
   const loadMore = useCallback(() => setLimit((l) => l + PAGE), []);
@@ -273,7 +321,7 @@ export function App() {
   useEffect(() => {
     if (!armPaste || !resultsReady || suppressArmedPaste.current) return;
     setArmPaste(false);
-    const it = visible[0];
+    const it = items[0];
     void (async () => {
       const shown = await invoke<boolean>("overlay_visible");
       if (suppressArmedPaste.current || !shown) return;
@@ -282,7 +330,7 @@ export function App() {
     })();
     // activate/flash close over the render that observed fresh results.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [armPaste, resultsReady, visible]);
+  }, [armPaste, resultsReady, items]);
 
   async function afterPaste(pasted: boolean) {
     if (pasted) return;
@@ -471,7 +519,7 @@ export function App() {
     searchRef.current?.focus();
   }
 
-  const view: View = locked ? "locked" : showSettings ? "settings" : "history";
+  const view: View = locked !== false ? "locked" : showSettings ? "settings" : "history";
 
   function onKeyDown(e: KeyboardEvent) {
     // Dialogs and settings own their keys.
@@ -488,12 +536,12 @@ export function App() {
       setHelpOpen(true);
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const last = Math.max(visible.length - 1, 0);
+      const last = Math.max(items.length - 1, 0);
       const next = e.key === "ArrowDown" ? Math.min(last, selected + 1) : Math.max(0, selected - 1);
-      if (e.shiftKey && visible[next]) {
+      if (e.shiftKey && items[next]) {
         // Shift+arrows grow the selection from the current row.
-        const from = visible[selected]?.id;
-        setMarked((prev) => new Set([...prev, ...(from ? [from] : []), visible[next].id]));
+        const from = items[selected]?.id;
+        setMarked((prev) => new Set([...prev, ...(from ? [from] : []), items[next].id]));
       }
       pick(next);
     } else if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "c") {
@@ -501,7 +549,7 @@ export function App() {
       const field = searchRef.current;
       if (inSearch && field && (field.selectionEnd ?? 0) > (field.selectionStart ?? 0)) return;
       e.preventDefault();
-      const it = visible[selected];
+      const it = items[selected];
       if (it) void copyOnly(it);
     } else if (e.key === "Enter") {
       e.preventDefault();
@@ -513,7 +561,7 @@ export function App() {
         setArmPaste(true);
         return;
       }
-      const it = visible[selected];
+      const it = items[selected];
       if (it) void activate(it, e.shiftKey);
     } else if (e.key === "Escape") {
       e.preventDefault();
@@ -523,7 +571,7 @@ export function App() {
       else if ((searchRef.current?.value ?? "").length > 0) setQuery("");
       else void invoke("hide_overlay");
     } else if (mod && e.key.toLowerCase() === "e") {
-      const it = visible[selected];
+      const it = items[selected];
       if (it && (it.kind === "text" || it.kind === "url")) {
         e.preventDefault();
         actions.edit(it);
@@ -531,14 +579,14 @@ export function App() {
     } else if (mod && e.key >= "1" && e.key <= "9") {
       e.preventDefault();
       if (!resultsReady) return;
-      const it = visible[Number(e.key) - 1];
+      const it = items[Number(e.key) - 1];
       if (it) void activate(it);
     } else if ((e.key === "Delete" || e.key === "Backspace") && mod) {
       // Ctrl/Cmd+Backspace deletes a word in the search box. It only deletes
       // the selected clip when that box is empty.
       if (inSearch && (searchRef.current?.value ?? "").length > 0) return;
       e.preventDefault();
-      const it = visible[selected];
+      const it = items[selected];
       if (it) void del(it.id);
     }
   }
@@ -555,11 +603,11 @@ export function App() {
     <div className="app" onKeyDown={onKeyDown}>
       <TitleBar
         tr={tr}
-        count={phase === "loading" && items.length === 0 ? null : visible.length}
+        count={phase === "loading" && items.length === 0 ? null : items.length}
         paused={paused}
         deviceCount={deviceCount}
         theme={theme}
-        locked={locked}
+        locked={locked !== false}
         inSettings={showSettings}
         onHome={() => void leaveSettings()}
         onToggleTheme={toggleTheme}
@@ -570,11 +618,14 @@ export function App() {
         }}
       />
 
+      {view === "locked" ? (
+        // Outside AnimatePresence: locking removes history at once, without an
+        // exit animation that would wait for the hidden window to come back.
+        <div className="view">{locked && <PinGate key={summon} tr={tr} onUnlock={() => setLocked(false)} />}</div>
+      ) : (
       <AnimatePresence mode="wait" initial={false}>
         <motion.div key={view} className="view" {...viewMotion}>
-          {view === "locked" ? (
-            <PinGate tr={tr} onUnlock={() => setLocked(false)} />
-          ) : view === "settings" ? (
+          {view === "settings" ? (
             <Settings
               tr={tr}
               lang={lang}
@@ -590,7 +641,7 @@ export function App() {
           ) : (
             <HistoryView
               tr={tr}
-              items={visible}
+              items={items}
               selected={selected}
               marked={marked}
               phase={phase}
@@ -604,6 +655,7 @@ export function App() {
               platform={platform}
               searchRef={searchRef}
               hasMore={hasMore}
+              summon={summon}
               onQuery={(q) => {
                 setArmPaste(false);
                 setQuery(q);
@@ -613,15 +665,20 @@ export function App() {
               onRetry={() => setTick((n) => n + 1)}
               onFilter={(f) => {
                 setFilter(f);
+                setLimit(PAGE);
                 selectedIdRef.current = null;
                 setSelected(0);
               }}
               onFavOnly={(on) => {
                 setFavOnly(on);
+                setLimit(PAGE);
                 selectedIdRef.current = null;
                 setSelected(0);
               }}
-              onSource={setSource}
+              onSource={(s) => {
+                setSource(s);
+                setLimit(PAGE);
+              }}
               onLoadMore={loadMore}
               onRowClick={rowClick}
               onDragItem={dragItem}
@@ -632,6 +689,7 @@ export function App() {
           )}
         </motion.div>
       </AnimatePresence>
+      )}
 
       <div className="banner">
         <Alert open={queueLeft > 0} tone="info" title={fill(tr("queue_left"), { n: queueLeft })}>
@@ -685,33 +743,38 @@ export function App() {
         </footer>
       )}
 
-      <ShortcutsDialog tr={tr} open={helpOpen} onOpenChange={setHelpOpen} platform={platform} />
-      <SnippetDialog tr={tr} open={snippetOpen} onOpenChange={setSnippetOpen} onSave={saveSnippet} />
-      <EditDialog
-        tr={tr}
-        text={editText}
-        onClose={() => setEditText(null)}
-        onPaste={(text) => void pasteText(text)}
-        onCopy={copyText}
-        onSaveSnippet={(text) => saveSnippet(text)}
-      />
-      <LabelDialog
-        tr={tr}
-        meta={labelItem}
-        groups={groups}
-        onClose={() => setLabelItem(null)}
-        onSave={({ label, abbrev }) => (labelItem ? saveMeta(labelItem, label, abbrev) : Promise.resolve())}
-      />
-      <AiDialog tr={tr} lang={lang} item={aiItem} onClose={() => setAiItem(null)} onResult={setEditText} />
-      <ConfirmDialog
-        open={confirmMany}
-        onOpenChange={setConfirmMany}
-        title={fill(tr("delete_n"), { n: markedItems.length })}
-        description={tr("delete_n_desc")}
-        confirmLabel={tr("delete")}
-        cancelLabel={tr("cancel")}
-        onConfirm={deleteMarked}
-      />
+      {/* Dialogs can show clips too, so none stays up over the lock. */}
+      {locked === false && (
+        <>
+          <ShortcutsDialog tr={tr} open={helpOpen} onOpenChange={setHelpOpen} platform={platform} />
+          <SnippetDialog tr={tr} open={snippetOpen} onOpenChange={setSnippetOpen} onSave={saveSnippet} />
+          <EditDialog
+            tr={tr}
+            text={editText}
+            onClose={() => setEditText(null)}
+            onPaste={(text) => void pasteText(text)}
+            onCopy={copyText}
+            onSaveSnippet={(text) => saveSnippet(text)}
+          />
+          <LabelDialog
+            tr={tr}
+            meta={labelItem}
+            groups={groups}
+            onClose={() => setLabelItem(null)}
+            onSave={({ label, abbrev }) => (labelItem ? saveMeta(labelItem, label, abbrev) : Promise.resolve())}
+          />
+          <AiDialog tr={tr} lang={lang} item={aiItem} onClose={() => setAiItem(null)} onResult={setEditText} />
+          <ConfirmDialog
+            open={confirmMany}
+            onOpenChange={setConfirmMany}
+            title={fill(tr("delete_n"), { n: markedItems.length })}
+            description={tr("delete_n_desc")}
+            confirmLabel={tr("delete")}
+            cancelLabel={tr("cancel")}
+            onConfirm={deleteMarked}
+          />
+        </>
+      )}
       <Toast notice={notice} />
     </div>
   );

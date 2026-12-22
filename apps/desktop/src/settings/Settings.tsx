@@ -187,6 +187,23 @@ export function Settings({
     persist(patch).catch(() => setDraft(prev));
   }
 
+  // A picked provider or model saves at once, like a switch.
+  // Resolves to whether it was saved.
+  function commitAi(p: { aiBaseUrl?: string; aiModel?: string }): Promise<boolean> {
+    const prev = draft;
+    setDraft((d) => ({ ...d, ...p }));
+    const patch: Partial<Config> = {};
+    if (p.aiBaseUrl !== undefined) patch.ai_base_url = p.aiBaseUrl.trim();
+    if (p.aiModel !== undefined) patch.ai_model = p.aiModel.trim();
+    return persist(patch).then(
+      () => true,
+      () => {
+        setDraft(prev);
+        return false;
+      },
+    );
+  }
+
   function onHotkey(accel: string) {
     // Only called once the shortcut is registered, so later saves keep it.
     saved.current = { ...saved.current, hotkey: accel.trim() || null };
@@ -273,7 +290,9 @@ export function Settings({
                 refresh={refresh}
               />
             )}
-            {section === "ai" && <AiSection tr={tr} draft={draft} onDraft={onDraft} onBlur={onTypedBlur} flash={flash} />}
+            {section === "ai" && (
+              <AiSection tr={tr} lang={lang} draft={draft} onDraft={onDraft} onCommit={commitAi} onBlur={onTypedBlur} flash={flash} />
+            )}
             {section === "backup" && (
               <BackupSection tr={tr} draft={draft} onDraft={onDraft} flash={flash} refresh={refresh} />
             )}

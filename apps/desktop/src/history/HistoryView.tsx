@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, type DragEvent, type MouseEvent, type RefObject } from "react";
+import { Fragment, useEffect, useRef, type DragEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { Files, Image as ImageIcon, Link2, Lock, Pin, Plus, Search, Star, Type, X } from "lucide-react";
 import { Button } from "../components/arc/button/button";
@@ -78,6 +78,7 @@ export function HistoryView({
   platform,
   searchRef,
   hasMore,
+  summon,
   onQuery,
   onClearSearch,
   onRetry,
@@ -102,11 +103,13 @@ export function HistoryView({
   filter: Filter;
   favOnly: boolean;
   source: string;
-  sources: { value: string; label: string }[];
+  sources: { value: string; label: string; icon?: ReactNode }[];
   platform: "mac" | "pc";
   searchRef: RefObject<HTMLInputElement | null>;
   /** The list was cut at the fetch limit; scrolling to the end fetches more. */
   hasMore: boolean;
+  /** Changes each time the window is shown or hidden. */
+  summon: number;
   onQuery: (q: string) => void;
   onClearSearch: () => void;
   onRetry: () => void;
@@ -124,9 +127,7 @@ export function HistoryView({
   const listRef = useRef<HTMLUListElement>(null);
   const moreRef = useRef<HTMLLIElement>(null);
 
-  // Reaching the end of a cut list fetches the next page. A filter that leaves
-  // the list short keeps the sentinel in view, so it keeps fetching until the
-  // list fills or the history runs out.
+  // Reaching the end of a cut list fetches the next page.
   useEffect(() => {
     const el = moreRef.current;
     if (!hasMore || !el) return;
@@ -238,7 +239,7 @@ export function HistoryView({
                 {tr("loading")}
               </li>
             )}
-            {phase === "ready" && items.length === 0 && (
+            {phase === "ready" && resultsReady && items.length === 0 && (
               <li className="empty" role="status">
                 {tr(emptyKey)}
               </li>
@@ -312,7 +313,7 @@ export function HistoryView({
             onClear={multi.clear}
           />
         ) : (
-          <Detail item={phase === "error" ? undefined : cursor} hint={items.length > 0} tr={tr} actions={actions} pasteBusy={pasteBusy} platform={platform} terms={terms} />
+          <Detail item={phase === "error" ? undefined : cursor} hint={items.length > 0} summon={summon} tr={tr} actions={actions} pasteBusy={pasteBusy} platform={platform} terms={terms} />
         )}
       </section>
     </div>
