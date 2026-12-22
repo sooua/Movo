@@ -67,12 +67,12 @@ function ItemDetail({ item, tr, actions, pasteBusy, platform, terms }: DetailPro
           {item.has_html && <Badge size="sm" color="violet">{tr("rich_text")}</Badge>}
           {item.label && (
             <Badge size="sm" outline icon={<Tag size={11} aria-hidden="true" />}>
-              {item.label}
+              <Highlight text={item.label} terms={terms} />
             </Badge>
           )}
           {item.abbrev && (
             <Badge size="sm" outline aria-label={`${tr("abbrev")} ${item.abbrev}`}>
-              {item.abbrev}
+              <Highlight text={item.abbrev} terms={terms} />
             </Badge>
           )}
           {item.is_sensitive && (
@@ -82,7 +82,7 @@ function ItemDetail({ item, tr, actions, pasteBusy, platform, terms }: DetailPro
           )}
           {smart.color && <span className="swatch" style={{ background: smart.color }} aria-hidden="true" />}
           <span className="detailFacts">
-            {source && <span>{source}</span>}
+            {source && <span><Highlight text={source} terms={terms} /></span>}
             {!item.has_image && item.kind !== "files" && (
               <span>
                 {text.length} {tr("chars")}

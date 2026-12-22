@@ -21,6 +21,9 @@ export interface Item {
 
 export type Filter = "all" | "text" | "url" | "image" | "files" | "sensitive";
 
+/** How far back the list goes. */
+export type Since = "any" | "today" | "week" | "month";
+
 export interface Config {
   hotkey: string | null;
   excluded_apps: string[];

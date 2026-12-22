@@ -62,6 +62,8 @@ pub struct ItemFilter {
     pub favorite: bool,
     pub source_app: Option<String>,
     pub label: Option<String>,
+    /// Only items last used at or after this time (epoch ms).
+    pub since: Option<i64>,
 }
 
 /// The distinct source apps and labels of live items, sorted.
@@ -71,10 +73,14 @@ pub struct Sources {
     pub labels: Vec<String>,
 }
 
-/// SQL for an [`ItemFilter`], bound as ?1..?5 by both history queries.
+/// SQL for an [`ItemFilter`], bound as ?1..?6 by both history queries.
 const FILTER_SQL: &str = "(?1 IS NULL OR i.kind = ?1) AND (?2 = 0 OR i.is_sensitive = 1) \
      AND (?3 = 0 OR i.is_favorite = 1) AND (?4 IS NULL OR i.source_app = ?4) \
-     AND (?5 IS NULL OR i.label = ?5)";
+     AND (?5 IS NULL OR i.label = ?5) AND (?6 IS NULL OR i.updated_at >= ?6)";
+
+/// Words of one search that are looked up; a longer query (a pasted paragraph)
+/// is matched on its first ones.
+const MAX_TERMS: usize = 32;
 
 /// A paired device on the allowlist (phase 5). `recipient` is the device's age
 /// X25519 public key (`age1…`) that the group key is wrapped to; `endpoint_id`
@@ -224,43 +230,117 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4)",
             params![id, plain, image, item.html()],
         )?;
-        conn.execute(
-            "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
-            params![id, fts_body(item.preview(), plain)],
-        )?;
+        index_item(&conn, &id, &index_text(kind, &item.preview(), plain, None))?;
         fetch(&conn, &id)
     }
 
-    /// Full-text search over preview + text payloads (FTS5). Falls back to
-    /// [`list`] when `query` has no searchable tokens. Favorites float, then
-    /// most-recent-first — same ordering as [`list`].
+    /// Search text payloads, OCR text, groups, abbreviations and source app
+    /// names. Falls back to [`list`] when `query` has nothing searchable.
+    /// Items matched only by the app they came from go last; otherwise the
+    /// order is the same as [`list`].
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Record>> {
         self.search_filtered(query, &ItemFilter::default(), limit)
     }
 
     /// [`search`](Self::search) within the items a filter lets through, so
-    /// `limit` counts matching rows.
+    /// `limit` counts matching rows. Every word has to match, each one anywhere.
     pub fn search_filtered(&self, query: &str, filter: &ItemFilter, limit: u32) -> Result<Vec<Record>> {
-        let Some(match_query) = fts_query(query) else {
+        let terms: Vec<Term> = query.split_whitespace().filter_map(Term::parse).take(MAX_TERMS).collect();
+        if terms.is_empty() {
             return self.list_filtered(filter, limit);
-        };
+        }
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
-            &format!(
-            "SELECT {RECORD_COLS} \
-             FROM clipboard_fts f \
-             JOIN clipboard_items i ON i.id = f.item_id \
+        let apps = distinct_apps(&conn)?;
+
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            filter.kind.clone().into(),
+            filter.sensitive.into(),
+            filter.favorite.into(),
+            filter.source_app.clone().into(),
+            filter.label.clone().into(),
+            filter.since.into(),
+            limit.into(),
+        ];
+        let mut bind = |v: String| {
+            args.push(v.into());
+            format!("?{}", args.len())
+        };
+        // Per word: the items it is found in, and the condition that also accepts
+        // items from an app it names.
+        let mut hits = Vec::new();
+        let mut own = Vec::new();
+        let mut matches = Vec::new();
+        for (n, term) in terms.iter().enumerate() {
+            let mut lookups = Vec::new();
+            if let Some(q) = &term.words {
+                lookups.push(format!("SELECT rowid FROM search_words WHERE search_words MATCH {}", bind(q.clone())));
+            }
+            if let Some(q) = &term.grams {
+                lookups.push(format!("SELECT rowid FROM search_grams WHERE search_grams MATCH {}", bind(q.clone())));
+            }
+            let like = bind(term.like());
+            hits.push(format!(
+                "t{n} AS MATERIALIZED (SELECT item_id FROM search_docs WHERE doc IN ({}) \
+                 UNION SELECT id FROM clipboard_items WHERE (label != '' OR abbrev != '') \
+                 AND (label LIKE {like} ESCAPE '\\' OR abbrev LIKE {like} ESCAPE '\\'))",
+                lookups.join(" UNION ")
+            ));
+            let from: Vec<String> = apps.iter().filter(|a| term.names_app(a)).map(|a| bind(a.clone())).collect();
+            let from = from.join(", ");
+            // The first word supplies the candidates, the others narrow them.
+            if n == 0 {
+                let mut candidates = "found AS MATERIALIZED (SELECT item_id FROM t0".to_string();
+                if !from.is_empty() {
+                    candidates += &format!(
+                        " UNION SELECT id FROM clipboard_items WHERE is_deleted = 0 AND source_app IN ({from})"
+                    );
+                }
+                hits.push(candidates + ")");
+            } else if from.is_empty() {
+                matches.push(format!(" AND i.id IN t{n}"));
+            } else {
+                matches.push(format!(" AND (i.id IN t{n} OR i.source_app IN ({from}))"));
+            }
+            own.push(format!("i.id IN t{n}"));
+        }
+        // Pick the page from the light table first; only its rows load their text.
+        let mut stmt = conn.prepare(&format!(
+            "WITH {}, page AS MATERIALIZED ( \
+                 SELECT i.id, {} AS own FROM found CROSS JOIN clipboard_items i ON i.id = found.item_id \
+                 WHERE i.is_deleted = 0 AND {FILTER_SQL}{} \
+                 ORDER BY own DESC, i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?7) \
+             SELECT {RECORD_COLS} FROM page p \
+             JOIN clipboard_items i ON i.id = p.id \
              JOIN clipboard_content c ON c.item_id = i.id \
-             WHERE f.body MATCH ?7 AND i.is_deleted = 0 AND {FILTER_SQL} \
-             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?6"
+             ORDER BY p.own DESC, i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC",
+            hits.join(", "),
+            own.join(" AND "),
+            matches.concat(),
         ))?;
         let rows = stmt
-            .query_map(
-                params![filter.kind, filter.sensitive, filter.favorite, filter.source_app, filter.label, limit, match_query],
-                row_to_record,
-            )?
+            .query_map(rusqlite::params_from_iter(args), row_to_record)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Finish the search index after an upgrade, newest items first, a batch per
+    /// call so other work gets its turn in between. Returns whether there may be
+    /// more. Until it is done, the middle of a word is not found in every item.
+    pub fn index_pending(&self, batch: u32) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.unchecked_transaction()?;
+        let docs = tx
+            .prepare("SELECT doc, item_id FROM search_docs WHERE grams = 0 ORDER BY doc DESC LIMIT ?1")?
+            .query_map(params![batch], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        for (doc, id) in &docs {
+            if let Some(text) = item_text(&tx, id)? {
+                index_grams(&tx, *doc, &text)?;
+            }
+            tx.execute("UPDATE search_docs SET grams = 1 WHERE doc = ?1", params![doc])?;
+        }
+        tx.commit()?;
+        Ok(docs.len() == batch as usize)
     }
 
     /// One live item by id.
@@ -292,11 +372,11 @@ impl Store {
             "SELECT {RECORD_COLS} \
              FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id \
              WHERE i.is_deleted = 0 AND {FILTER_SQL} \
-             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?6"
+             ORDER BY i.is_pinned DESC, i.is_favorite DESC, i.updated_at DESC LIMIT ?7"
         ))?;
         let rows = stmt
             .query_map(
-                params![filter.kind, filter.sensitive, filter.favorite, filter.source_app, filter.label, limit],
+                params![filter.kind, filter.sensitive, filter.favorite, filter.source_app, filter.label, filter.since, limit],
                 row_to_record,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -306,18 +386,10 @@ impl Store {
     /// The source apps (snippets aside) and labels live items carry.
     pub fn sources(&self) -> Result<Sources> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let distinct = |sql: &str| -> Result<Vec<String>> {
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        };
         Ok(Sources {
-            apps: distinct(
-                "SELECT DISTINCT source_app FROM clipboard_items \
-                 WHERE is_deleted = 0 AND source_app IS NOT NULL AND source_app NOT IN ('', 'snippet') \
-                 ORDER BY source_app",
-            )?,
-            labels: distinct(
+            apps: distinct_apps(&conn)?,
+            labels: distinct_strings(
+                &conn,
                 "SELECT DISTINCT label FROM clipboard_items \
                  WHERE is_deleted = 0 AND label != '' ORDER BY label",
             )?,
@@ -446,7 +518,7 @@ impl Store {
             "UPDATE clipboard_items SET hlc = ?2 WHERE id = ?1",
             params![id, hlc],
         )?;
-        refresh_fts(&conn, id)
+        reindex(&conn, id)
     }
 
     /// Set an item's label (snippet group). Blank clears it.
@@ -707,7 +779,7 @@ impl Store {
                         "UPDATE clipboard_content SET ocr_text = ?2 WHERE item_id = ?1",
                         params![row.id, row.ocr_text],
                     )?;
-                    refresh_fts(&conn, &row.id)?;
+                    reindex(&conn, &row.id)?;
                 }
                 Ok(true)
             }
@@ -740,7 +812,7 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![row.id, row.plain_text, row.image_png, row.html, row.ocr_text],
                 )?;
-                refresh_fts(&conn, &row.id)?;
+                reindex(&conn, &row.id)?;
                 Ok(true)
             }
         }
@@ -848,6 +920,22 @@ impl Store {
 }
 
 /// Collect the `id` column of a query into a Vec.
+fn distinct_strings(conn: &Connection, sql: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// The apps live items came from (snippets aside), sorted.
+fn distinct_apps(conn: &Connection) -> Result<Vec<String>> {
+    distinct_strings(
+        conn,
+        "SELECT DISTINCT source_app FROM clipboard_items \
+         WHERE is_deleted = 0 AND source_app IS NOT NULL AND source_app NOT IN ('', 'snippet') \
+         ORDER BY source_app",
+    )
+}
+
 fn collect_ids(
     conn: &Connection,
     sql: &str,
@@ -860,13 +948,13 @@ fn collect_ids(
     Ok(ids)
 }
 
-/// Hard-delete items by id (content cascades via FK; FTS has no FK so it is
-/// cleaned explicitly). Duplicate ids are harmless — a second delete no-ops.
+/// Hard-delete items by id (content cascades via FK; the search index has no FK
+/// so it is cleaned explicitly). Duplicate ids are harmless — a second delete no-ops.
 fn hard_delete(conn: &Connection, ids: &[String]) -> Result<usize> {
     let mut removed = 0;
     for id in ids {
         let n = conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])?;
-        conn.execute("DELETE FROM clipboard_fts WHERE item_id = ?1", params![id])?;
+        unindex_item(conn, id)?;
         removed += n;
     }
     Ok(removed)
@@ -959,6 +1047,17 @@ fn migrate(conn: &Connection) -> Result<String> {
          ON clipboard_items(is_deleted, is_pinned, is_favorite, updated_at)",
         [],
     )?;
+    // Lists the source apps (filter and search) without reading every row.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_source ON clipboard_items(is_deleted, source_app)",
+        [],
+    )?;
+    // The few items with a group or abbreviation, for searching those.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_named ON clipboard_items(label, abbrev) \
+         WHERE (label != '' OR abbrev != '')",
+        [],
+    )?;
     // devices predating step 5 lack the iroh node id column.
     let _ = conn.execute(
         "ALTER TABLE devices ADD COLUMN endpoint_id TEXT NOT NULL DEFAULT ''",
@@ -996,15 +1095,22 @@ fn migrate(conn: &Connection) -> Result<String> {
         "CREATE INDEX IF NOT EXISTS idx_items_hlc ON clipboard_items(hlc)",
         [],
     )?;
-    // Full-text index (FTS5, bundled with rusqlite). Standalone table keyed by
-    // item_id; soft-deletes are filtered at query time via a JOIN, so rows are
-    // never removed here. unicode61 keeps each CJK run as one token, so a search
-    // for a character in the middle of a sentence never matches. We segment CJK
-    // into single-character tokens (see [`segment_fts`]) and rebuild when an
-    // older index (or a pre-FTS database) is opened.
+    // Search index (FTS5, bundled with rusqlite): `search_docs` numbers the
+    // items, `search_words` holds words and single CJK characters (see
+    // [`segment_fts`]), `search_grams` holds three-letter pieces so the middle
+    // of a word matches too. Neither keeps a copy of the text. Soft-deleted
+    // items stay indexed and are filtered at query time.
     conn.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_fts
-            USING fts5(item_id UNINDEXED, body, tokenize = 'unicode61');",
+        "CREATE TABLE IF NOT EXISTS search_docs (
+            doc     INTEGER PRIMARY KEY,
+            item_id TEXT NOT NULL UNIQUE,
+            grams   INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_docs_pending ON search_docs(doc) WHERE grams = 0;
+        CREATE VIRTUAL TABLE IF NOT EXISTS search_words
+            USING fts5(body, content = '', contentless_delete = 1, tokenize = 'unicode61');
+        CREATE VIRTUAL TABLE IF NOT EXISTS search_grams
+            USING fts5(body, content = '', contentless_delete = 1, tokenize = 'trigram');",
     )?;
     let fts_version: Option<String> = conn
         .query_row(
@@ -1030,27 +1136,27 @@ fn migrate(conn: &Connection) -> Result<String> {
 }
 
 /// Bump when the indexed text shape changes so existing databases rebuild.
-const FTS_INDEX_VERSION: &str = "cjk-chars-v1";
+const FTS_INDEX_VERSION: &str = "words-grams-v1";
 
-/// Reindex every row with the current [`fts_body`] segmentation.
+/// Reindex every row's words; [`Store::index_pending`] adds the grams, which
+/// take several times longer, without holding up the start. Also drops the index versions before this one used; an
+/// older app opening this database builds its own again.
 fn rebuild_fts(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM clipboard_fts", [])?;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS clipboard_fts;
+         DELETE FROM search_docs;
+         INSERT INTO search_words(search_words) VALUES ('delete-all');
+         INSERT INTO search_grams(search_grams) VALUES ('delete-all');",
+    )?;
     let mut stmt = conn.prepare(
-        "SELECT i.id, i.preview_text, c.plain_text \
+        "SELECT i.id, i.kind, i.preview_text, c.plain_text, c.ocr_text \
          FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id",
     )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut insert = conn.prepare("INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)")?;
-    for (id, preview, plain) in rows {
-        insert.execute(params![id, fts_body(preview, plain.as_deref())])?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let (id, kind, preview): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let (plain, ocr): (Option<String>, Option<String>) = (r.get(3)?, r.get(4)?);
+        index_words(conn, &id, &index_text(&kind, &preview, plain.as_deref(), ocr.as_deref()), false)?;
     }
     Ok(())
 }
@@ -1114,14 +1220,45 @@ fn device_u32(device_id: &str) -> u32 {
     u32::from_str_radix(hex.get(0..8).unwrap_or("0"), 16).unwrap_or(0)
 }
 
-/// Text indexed for one item: preview plus its text payload (if any), with CJK
-/// segmented so a substring in the middle of a sentence is searchable.
-fn fts_body(preview: String, plain_text: Option<&str>) -> String {
-    let combined = match plain_text {
-        Some(t) => format!("{preview} {t}"),
-        None => preview,
-    };
-    segment_fts(&combined)
+/// Text indexed for one item. The preview of a text item only repeats its text.
+fn index_text(kind: &str, preview: &str, plain: Option<&str>, ocr: Option<&str>) -> String {
+    let preview = if plain.is_some() && matches!(kind, "text" | "url") { None } else { Some(preview) };
+    [preview, plain, ocr].into_iter().flatten().collect::<Vec<_>>().join("\n")
+}
+
+/// Add an item that is not in the search index yet.
+fn index_item(conn: &Connection, id: &str, text: &str) -> Result<()> {
+    let doc = index_words(conn, id, text, true)?;
+    index_grams(conn, doc, text)
+}
+
+/// Number an item and index its words. `grams` says whether its grams follow
+/// right away or are left to [`Store::index_pending`].
+fn index_words(conn: &Connection, id: &str, text: &str, grams: bool) -> Result<i64> {
+    conn.prepare_cached("INSERT INTO search_docs (item_id, grams) VALUES (?1, ?2)")?
+        .execute(params![id, grams])?;
+    let doc = conn.last_insert_rowid();
+    conn.prepare_cached("INSERT INTO search_words (rowid, body) VALUES (?1, ?2)")?
+        .execute(params![doc, segment_fts(text)])?;
+    Ok(doc)
+}
+
+fn index_grams(conn: &Connection, doc: i64, text: &str) -> Result<()> {
+    conn.prepare_cached("INSERT INTO search_grams (rowid, body) VALUES (?1, ?2)")?
+        .execute(params![doc, text])?;
+    Ok(())
+}
+
+fn unindex_item(conn: &Connection, id: &str) -> Result<()> {
+    let doc: Option<i64> = conn
+        .query_row("SELECT doc FROM search_docs WHERE item_id = ?1", params![id], |r| r.get(0))
+        .optional()?;
+    if let Some(doc) = doc {
+        conn.execute("DELETE FROM search_words WHERE rowid = ?1", params![doc])?;
+        conn.execute("DELETE FROM search_grams WHERE rowid = ?1", params![doc])?;
+        conn.execute("DELETE FROM search_docs WHERE doc = ?1", params![doc])?;
+    }
+    Ok(())
 }
 
 /// True for Han, Kana, and Hangul characters. unicode61 treats a whole run of
@@ -1184,35 +1321,67 @@ fn phrase_tokens(token: &str) -> Vec<String> {
     parts
 }
 
-/// Turn raw user input into a safe FTS5 MATCH expression: each whitespace-separated
-/// word becomes a quoted prefix term (implicit AND). CJK words become a phrase of
-/// single characters so `预算` matches the middle of `明天开会讨论预算` and does
-/// not match those characters scattered apart. Returns `None` when nothing
-/// searchable remains, so callers fall back to a plain list. Quoting neutralises
-/// FTS5 operator syntax so arbitrary input can't produce a query error.
-fn fts_query(input: &str) -> Option<String> {
-    let terms: Vec<String> = input
-        .split_whitespace()
-        .map(|tok| tok.replace(['"', '*'], ""))
-        .filter(|tok| !tok.is_empty())
-        .filter_map(|tok| {
-            if tok.chars().any(is_cjk) {
-                let phrase = phrase_tokens(&tok);
-                if phrase.is_empty() {
-                    None
-                } else {
-                    Some(format!("\"{}\"*", phrase.join(" ")))
-                }
-            } else {
-                Some(format!("\"{tok}\"*"))
-            }
-        })
-        .collect();
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" "))
+/// One word of a search and the index lookups that find it.
+struct Term {
+    text: String,
+    /// `search_words` query: the word as a prefix, or a CJK run as a phrase of
+    /// single characters, so `预算` matches the middle of `明天开会讨论预算` and
+    /// not those characters scattered apart.
+    words: Option<String>,
+    /// `search_grams` query: the word anywhere, from three characters up.
+    grams: Option<String>,
+}
+
+impl Term {
+    /// `None` when nothing in the word is searchable. Quoting neutralises FTS5
+    /// operator syntax, so arbitrary input can't produce a query error.
+    fn parse(raw: &str) -> Option<Term> {
+        let text = raw.replace(['"', '*', '\0'], "");
+        let tokens = phrase_tokens(&text);
+        let words = (!tokens.is_empty()).then(|| format!("\"{}\"*", tokens.join(" ")));
+        // A run of CJK characters is already found anywhere by the word index.
+        let all_cjk = text.chars().all(|c| is_cjk(c) || !c.is_alphanumeric()) && !tokens.is_empty();
+        let grams = (!all_cjk && text.chars().count() >= 3).then(|| format!("\"{text}\""));
+        (words.is_some() || grams.is_some()).then_some(Term { text, words, grams })
     }
+
+    /// The word anywhere in a short field, as a LIKE pattern (escaped with `\`).
+    fn like(&self) -> String {
+        let mut out = String::from("%");
+        for c in self.text.chars() {
+            if matches!(c, '%' | '_' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('%');
+        out
+    }
+
+    /// Whether the word names this source app: from its start, or anywhere from
+    /// three characters up ("code" finds "VSCode").
+    fn names_app(&self, source: &str) -> bool {
+        let name = app_name(source).to_lowercase();
+        let word = self.text.to_lowercase();
+        match word.chars().count() {
+            0 | 1 => false,
+            2 => name.starts_with(&word),
+            _ => name.contains(&word),
+        }
+    }
+}
+
+/// The app name the UI shows: "Code.exe" is "Code", "com.microsoft.VSCode" is
+/// "VSCode". Keep in step with `appName` in the frontend's `lib/smart.ts`.
+fn app_name(source: &str) -> &str {
+    let base = match source.len().checked_sub(4).and_then(|n| source.split_at_checked(n)) {
+        Some((name, ext)) if ext.eq_ignore_ascii_case(".exe") => name,
+        _ => source,
+    };
+    let parts: Vec<&str> = base.split('.').collect();
+    let bundle_id = parts.len() >= 3
+        && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    if bundle_id { parts[parts.len() - 1] } else { base }
 }
 
 /// Column list every [`Record`] query selects, in [`row_to_record`] order.
@@ -1220,29 +1389,30 @@ const RECORD_COLS: &str = "i.id, i.content_hash, i.kind, i.preview_text, c.plain
      c.image_png IS NOT NULL, i.source_app, i.is_favorite, i.is_pinned, i.is_sensitive, \
      i.created_at, i.updated_at, i.secret_kind, c.html IS NOT NULL, c.ocr_text, i.label, i.abbrev";
 
-/// Rebuild an item's search row from its current preview, text and OCR text.
-fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
-    let row: Option<(String, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT i.preview_text, c.plain_text, c.ocr_text FROM clipboard_items i \
-             JOIN clipboard_content c ON c.item_id = i.id WHERE i.id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    conn.execute("DELETE FROM clipboard_fts WHERE item_id = ?1", params![id])?;
-    if let Some((preview, plain, ocr)) = row {
-        let mut body = fts_body(preview, plain.as_deref());
-        if let Some(o) = ocr {
-            body.push(' ');
-            body.push_str(&o);
-        }
-        conn.execute(
-            "INSERT INTO clipboard_fts (item_id, body) VALUES (?1, ?2)",
-            params![id, body],
-        )?;
+/// Rebuild an item's search entry from its current text and OCR text.
+fn reindex(conn: &Connection, id: &str) -> Result<()> {
+    unindex_item(conn, id)?;
+    if let Some(text) = item_text(conn, id)? {
+        index_item(conn, id, &text)?;
     }
     Ok(())
+}
+
+/// The text to index for a stored item.
+fn item_text(conn: &Connection, id: &str) -> Result<Option<String>> {
+    let text = conn
+        .query_row(
+            "SELECT i.kind, i.preview_text, c.plain_text, c.ocr_text FROM clipboard_items i \
+             JOIN clipboard_content c ON c.item_id = i.id WHERE i.id = ?1",
+            params![id],
+            |r| {
+                let (kind, preview): (String, String) = (r.get(0)?, r.get(1)?);
+                let (plain, ocr): (Option<String>, Option<String>) = (r.get(2)?, r.get(3)?);
+                Ok(index_text(&kind, &preview, plain.as_deref(), ocr.as_deref()))
+            },
+        )
+        .optional()?;
+    Ok(text)
 }
 
 fn fetch(conn: &Connection, id: &str) -> Result<Record> {
@@ -1646,27 +1816,123 @@ mod tests {
                     "",
                 )
                 .unwrap();
-            // Simulate an index built before CJK segmentation, and drop the
-            // version marker so the next open rebuilds it.
+            let img = s
+                .insert(&ClipItem::from_png(vec![1, 2, 3], 1, 1), None, false, "")
+                .unwrap();
+            s.set_ocr_text(&img.id, "扫描发票合计 subtotal").unwrap();
+            // Put back what v1.0.0 left on disk: its own index and marker.
             {
                 let conn = s.conn.lock().unwrap();
-                conn.execute("DELETE FROM clipboard_fts", []).unwrap();
-                conn.execute(
-                    "INSERT INTO clipboard_fts (item_id, body) \
-                     SELECT id, preview_text FROM clipboard_items",
-                    [],
+                conn.execute_batch(
+                    "DROP TABLE search_docs; DROP TABLE search_words; DROP TABLE search_grams;
+                     CREATE VIRTUAL TABLE clipboard_fts
+                        USING fts5(item_id UNINDEXED, body, tokenize = 'unicode61');
+                     INSERT INTO clipboard_fts (item_id, body)
+                        SELECT id, preview_text FROM clipboard_items;
+                     UPDATE sync_meta SET value = 'cjk-chars-v1' WHERE key = 'fts_index';",
                 )
                 .unwrap();
-                conn.execute("DELETE FROM sync_meta WHERE key = 'fts_index'", [])
-                    .unwrap();
             }
             rec.id
         };
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.search("预算", 10).unwrap().len(), 1, "rebuilt index matches");
-        assert_eq!(s.list(10).unwrap()[0].id, id);
+        let hits = s.search("预算", 10).unwrap();
+        assert_eq!(hits.len(), 1, "rebuilt index matches");
+        assert_eq!(hits[0].id, id);
+        assert_eq!(s.search("发票", 10).unwrap().len(), 1, "OCR text survives the rebuild");
+        // Middles of words arrive in batches; a restart picks up where it stopped.
+        assert!(s.search("total", 10).unwrap().is_empty());
+        assert!(s.index_pending(1).unwrap());
+        assert_eq!(s.search("total", 10).unwrap().len(), 1);
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert!(s.index_pending(1).unwrap());
+        assert!(!s.index_pending(1).unwrap());
+        assert_eq!(s.search("预算", 10).unwrap().len(), 1);
         drop(s);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn search_finds_the_middle_of_a_word() {
+        let s = mem();
+        s.insert(&ClipItem::from_text("const relTime = clipboard").unwrap(), None, false, "")
+            .unwrap();
+        for q in ["time", "Time", "board", "rel", "lTi", "time board", "= clip"] {
+            assert_eq!(s.search(q, 10).unwrap().len(), 1, "{q}");
+        }
+        assert!(s.search("time zebra", 10).unwrap().is_empty(), "every word has to match");
+        assert!(s.search("im", 10).unwrap().is_empty(), "two letters match a word's start only");
+        // Many words, as when a paragraph is pasted into the search box.
+        assert_eq!(s.search(&"time ".repeat(500), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_covers_group_abbreviation_and_app() {
+        let s = mem();
+        let add = |text: &str, app: &str| {
+            s.insert(&ClipItem::from_text(text).unwrap(), Some(app), false, "").unwrap().id
+        };
+        let ids = |q: &str| s.search(q, 10).unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let snippet = add("12 Main St", "snippet");
+        s.set_label(&snippet, "客户 100%").unwrap();
+        s.set_abbrev(&snippet, ";addr").unwrap();
+        assert_eq!(ids("客户"), [snippet.clone()]);
+        assert_eq!(ids("100%"), [snippet.clone()]);
+        assert_eq!(ids("addr"), [snippet.clone()]);
+        assert!(ids("snippet").is_empty(), "the snippet marker is not an app");
+
+        let about_code = add("code review notes", "chrome.exe");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let from_code = add("预算表", "Code.exe");
+        let from_bundle = add("todo", "com.microsoft.VSCode");
+        // Text matches first, although the others are newer.
+        assert_eq!(ids("code")[0], about_code);
+        assert_eq!(ids("code").len(), 3);
+        // The app name narrows a search for text.
+        assert_eq!(ids("code 预算"), [from_code.clone()]);
+        assert_eq!(ids("预算 code"), [from_code]);
+        assert!(ids("microsoft").is_empty(), "only the shown name counts");
+        assert!(ids("exe").is_empty());
+        assert_eq!(ids("vscode"), [from_bundle.clone()]);
+        s.delete(&from_bundle).unwrap();
+        assert!(ids("vscode").is_empty());
+    }
+
+    #[test]
+    fn since_filter_goes_by_last_use() {
+        let s = mem();
+        let old = s.insert(&ClipItem::from_text("old note").unwrap(), None, false, "").unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE clipboard_items SET updated_at = 1000 WHERE id = ?1", params![old.id])
+            .unwrap();
+        s.insert(&ClipItem::from_text("new note").unwrap(), None, false, "").unwrap();
+        let filter = ItemFilter { since: Some(2000), ..Default::default() };
+        for q in ["", "note"] {
+            let rows = s.search_filtered(q, &filter, 10).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].preview_text, "new note");
+        }
+    }
+
+    #[test]
+    fn pruned_items_leave_the_index() {
+        let s = mem();
+        for i in 0..3 {
+            s.insert(&ClipItem::from_text(&format!("gone{i}")).unwrap(), None, false, "").unwrap();
+        }
+        s.prune(Some(1), None).unwrap();
+        let docs: i64 = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM search_docs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(docs, 1);
+        assert_eq!(s.search("gone", 10).unwrap().len(), 1);
+        assert_eq!(s.search("one", 10).unwrap().len(), 1);
     }
 
     #[test]
@@ -1810,7 +2076,10 @@ mod tests {
         let img = s
             .insert(&ClipItem::from_png(vec![1, 2, 3], 1, 1), None, false, "")
             .unwrap();
+        s.set_ocr_text(&img.id, "本月发票合计").unwrap();
+        assert_eq!(s.search("发票", 100).unwrap().len(), 1, "CJK is found mid-sentence");
         s.set_ocr_text(&img.id, "invoice total").unwrap();
+        assert!(s.search("发票", 100).unwrap().is_empty(), "replaced text is gone");
         let hits = s.search("invoice", 100).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].ocr_text.as_deref(), Some("invoice total"));

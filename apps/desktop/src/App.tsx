@@ -18,7 +18,8 @@ import { SnippetDialog } from "./history/SnippetDialog";
 import { fill, Lang, loadLang, saveLang, t, type Key } from "./i18n";
 import { appName, expandVariables, hasVariables, isSnippet, mergedText } from "./lib/smart";
 import { applyTheme, loadTheme, saveTheme, type Theme } from "./lib/theme";
-import type { Config, DeviceRow, Filter, Item } from "./lib/types";
+import { dayStart } from "./lib/format";
+import type { Config, DeviceRow, Filter, Item, Since } from "./lib/types";
 import { PinGate } from "./lock/PinGate";
 import { Settings } from "./settings/Settings";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
@@ -28,14 +29,18 @@ import { Toast, type Notice } from "./ui/Toast";
 /** Rows fetched per page of history. */
 const PAGE = 200;
 
+/** Calendar days before today each range reaches back to. */
+const SINCE_DAYS: Record<Exclude<Since, "any">, number> = { today: 0, week: 6, month: 29 };
+
 /** The backend's form of the list filters (`ItemFilter` in the store). */
-function itemFilter(filter: Filter, favOnly: boolean, source: string) {
+function itemFilter(filter: Filter, favOnly: boolean, source: string, since: Since) {
   return {
     kind: filter === "all" || filter === "sensitive" ? null : filter,
     sensitive: filter === "sensitive",
     favorite: favOnly,
     source_app: source.startsWith("app:") ? source.slice(4) : null,
     label: source.startsWith("group:") ? source.slice(6) : null,
+    since: since === "any" ? null : dayStart(SINCE_DAYS[since]),
   };
 }
 
@@ -70,6 +75,7 @@ export function App() {
   const [needsAx, setNeedsAx] = useState(false);
   const [os, setOs] = useState("windows");
   const [source, setSource] = useState("all");
+  const [since, setSince] = useState<Since>("any");
   const [marked, setMarked] = useState<Set<string>>(new Set());
   // Rows being deleted: they fold away while the list is fetched again.
   const [leaving, setLeaving] = useState<Set<string>>(new Set());
@@ -90,7 +96,7 @@ export function App() {
   const selectedIdRef = useRef<string | null>(null);
   const queryRef = useRef(query);
   // What the list is asked to show, and the last such request that was answered.
-  const viewKey = JSON.stringify([query, filter, favOnly, source]);
+  const viewKey = JSON.stringify([query, filter, favOnly, source, since]);
   const viewKeyRef = useRef(viewKey);
   const answeredKey = useRef(viewKey);
   const pasting = useRef(false);
@@ -125,7 +131,7 @@ export function App() {
     const timer = window.setTimeout(
       async () => {
         try {
-          const rows = await invoke<Item[]>("search_items", { query, limit, filter: itemFilter(filter, favOnly, source) });
+          const rows = await invoke<Item[]>("search_items", { query, limit, filter: itemFilter(filter, favOnly, source, since) });
           if (!alive) return;
           setItems(rows);
           setResultKey(viewKey);
@@ -195,6 +201,7 @@ export function App() {
         setFilter("all");
         setFavOnly(false);
         setSource("all");
+        setSince("any");
         setLimit(PAGE);
         setMarked(new Set());
         setSelected(0);
@@ -262,7 +269,7 @@ export function App() {
   }, [apps, groups, lang, appIcons]);
 
   // A new search or filter starts a fresh selection.
-  useEffect(() => setMarked(new Set()), [query, filter, favOnly, source]);
+  useEffect(() => setMarked(new Set()), [query, filter, favOnly, source, since]);
 
   useEffect(() => {
     if (selected >= items.length) setSelected(Math.max(0, items.length - 1));
@@ -693,6 +700,7 @@ export function App() {
               filter={filter}
               favOnly={favOnly}
               source={source}
+              since={since}
               sources={sources}
               platform={platform}
               searchRef={searchRef}
@@ -721,10 +729,15 @@ export function App() {
                 setSource(s);
                 setLimit(PAGE);
               }}
+              onSince={(s) => {
+                setSince(s);
+                setLimit(PAGE);
+              }}
               onClearFilters={() => {
                 setFilter("all");
                 setFavOnly(false);
                 setSource("all");
+                setSince("any");
                 setLimit(PAGE);
                 searchRef.current?.focus();
               }}
