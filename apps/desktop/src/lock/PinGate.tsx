@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { motion, useReducedMotion } from "motion/react";
+import { motion, useAnimate, useReducedMotion } from "motion/react";
 import { Lock } from "lucide-react";
 import { Button } from "../components/arc/button/button";
 import { Input } from "../components/arc/input/input";
@@ -15,6 +15,8 @@ export function PinGate({ tr, onUnlock }: { tr: Tr; onUnlock: () => void }) {
   const [pin, setPin] = useState("");
   const [err, setErr] = useState(false);
   const [busy, setBusy] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const [field, animate] = useAnimate<HTMLDivElement>();
 
   async function submit() {
     if (!pin) return;
@@ -25,6 +27,9 @@ export function PinGate({ tr, onUnlock }: { tr: Tr; onUnlock: () => void }) {
     else {
       setErr(true);
       setPin("");
+      // Ready for the next try, however this one was sent.
+      input.current?.focus();
+      if (!reduce) animate(field.current, { x: [0, -6, 5, -3, 0] }, { duration: 0.28 });
     }
   }
 
@@ -44,7 +49,9 @@ export function PinGate({ tr, onUnlock }: { tr: Tr; onUnlock: () => void }) {
           <Lock size={20} strokeWidth={1.75} aria-hidden="true" />
         </span>
         <h1 className="lockTitle">{tr("app_locked")}</h1>
+        <div ref={field}>
         <Input
+          ref={input}
           label={tr("pin_enter")}
           type="password"
           inputMode="numeric"
@@ -58,6 +65,7 @@ export function PinGate({ tr, onUnlock }: { tr: Tr; onUnlock: () => void }) {
           }}
           data-testid="pin-input"
         />
+        </div>
         <Button type="submit" variant="primary" loading={busy} disabled={!pin}>
           {tr("unlock")}
         </Button>

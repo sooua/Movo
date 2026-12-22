@@ -909,7 +909,10 @@ test("times read as words in the UI language", async ({ page }) => {
     item({ id: "min", preview_text: "minutes", updated_at: now - 5 * 60_000 }),
     item({ id: "yday", preview_text: "yesterday", updated_at: yesterday.getTime() }),
   ]);
-  await expect(page.locator(".list .meta")).toHaveText(["刚刚", "5 分钟前", "昨天"]);
+  await expect(page.locator(".list .meta")).toHaveText(["刚刚", "5 分钟前", "12:00"]);
+  // Search results have no day headings, so the row says the day itself.
+  await page.getByTestId("search").fill("yesterday");
+  await expect(page.locator(".list .meta")).toHaveText(["昨天"]);
 });
 
 test("narrow window stacks the detail under the list and keeps settings labels readable", async ({ page }) => {
@@ -1013,4 +1016,74 @@ test("? opens the full shortcut list unless it is part of a search", async ({ pa
 
   await page.getByTestId("open-shortcuts").click();
   await expect(dialog).toBeVisible();
+});
+
+test("with several rows selected, the keys act on all of them", async ({ page }) => {
+  await openHistory(page, history());
+  const search = page.getByTestId("search");
+  await search.press("Shift+ArrowDown");
+  await expect(page.getByTestId("multi-panel")).toBeVisible();
+  await expect(page.getByTestId("hint-esc")).toContainText("取消选择");
+
+  await search.press("Control+c");
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.texts.length)).toBe(1);
+  await search.press("Control+Delete");
+  const confirm = page.getByRole("dialog");
+  await expect(confirm).toContainText("2");
+  await confirm.getByRole("button", { name: "取消" }).click();
+  await expect(confirm).toHaveCount(0);
+
+  await search.focus();
+  await search.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.__movoE2E.queued.length)).toBe(2);
+  expect(await pastes(page)).toEqual([]);
+});
+
+test("deleting twice in a row takes two neighbours, and undo brings the last one back", async ({ page }) => {
+  const now = Date.now();
+  await openHistory(page, ["one", "two", "three"].map((id, i) => item({ id, preview_text: id, updated_at: now - i * 1000 })));
+  const search = page.getByTestId("search");
+  await search.press("Control+Delete");
+  await search.press("Control+Delete");
+  await expect(page.getByRole("option")).toHaveCount(1);
+  await expect(page.getByRole("option", { selected: true })).toContainText("three");
+  await page.getByRole("button", { name: "撤销" }).click();
+  await expect(page.getByRole("option", { name: /two/ })).toBeVisible();
+  await expect(page.locator("[data-leaving]")).toHaveCount(0);
+});
+
+test("an empty filter offers a way back to everything", async ({ page }) => {
+  await openHistory(page, history());
+  const all = await page.getByRole("option").count();
+  await page.getByRole("button", { name: "图片" }).click();
+  await page.getByTestId("favorites-only").click();
+  await page.getByTestId("clear-filters").click();
+  await expect(page.getByRole("option")).toHaveCount(all);
+  await expect(page.getByTestId("favorites-only")).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByTestId("search")).toBeFocused();
+});
+
+test("the detail actions fit on one line at the default and the narrowest size", async ({ page }) => {
+  await openHistory(page, [item({ id: "rich", preview_text: "rich", has_html: true })]);
+  for (const width of [1040, 520]) {
+    await page.setViewportSize({ width, height: 700 });
+    const tops = await page.locator(".detailActions > button").evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
+    expect(tops.length).toBeGreaterThan(3);
+    expect(new Set(tops).size).toBe(1);
+  }
+});
+
+test("a wrong PIN clears the field and keeps it focused", async ({ page }) => {
+  await openHistory(page, history());
+  await page.evaluate(() => {
+    const db = JSON.parse(localStorage.getItem("movo-e2e-db")!);
+    localStorage.setItem("movo-e2e-db", JSON.stringify({ ...db, pin: "1234" }));
+  });
+  await page.reload();
+  const pin = page.getByTestId("pin-input");
+  await pin.fill("9999");
+  await page.getByRole("button", { name: "解锁" }).click();
+  await expect(pin).toHaveAccessibleDescription(/PIN 错误/);
+  await expect(pin).toHaveValue("");
+  await expect(pin).toBeFocused();
 });

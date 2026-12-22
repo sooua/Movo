@@ -262,9 +262,9 @@ export function Settings({
           <motion.div
             key={section}
             className="page"
-            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 14, filter: `blur(${motionTokens.blur.subtle}px)` }}
-            animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-            transition={{ duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}
+            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] }}
           >
             <h2 className="paneTitle">{tr(current.label)}</h2>
             {section === "general" && (

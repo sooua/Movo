@@ -1,14 +1,14 @@
 import { Fragment, useEffect, useRef, type DragEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
-import { Files, Image as ImageIcon, Link2, Lock, Pin, Plus, Search, Star, Type, X } from "lucide-react";
+import { Check, Files, Image as ImageIcon, Link2, Lock, Pin, Plus, Search, Star, Type, X } from "lucide-react";
 import { Button } from "../components/arc/button/button";
 import SegmentedControl from "../components/arc/segmented-control/segmented-control";
 import { Input } from "../components/arc/input/input";
 import { Select } from "../components/arc/select/select";
 import { motionTokens } from "../components/arc/motion-tokens";
 import type { Key, Tr } from "../i18n";
-import { daysAgo, relTime } from "../lib/format";
-import { imageCaption, maskSecret } from "../lib/smart";
+import { clockTime, daysAgo, relTime } from "../lib/format";
+import { colorOf, imageCaption, maskSecret } from "../lib/smart";
 import type { Filter, Item } from "../lib/types";
 import { IconButton } from "../ui/IconButton";
 import { Detail, type ItemActions } from "./Detail";
@@ -48,6 +48,8 @@ function KindIcon({ item }: { item: Item }) {
   if (item.kind === "url") return <Link2 {...p} />;
   if (item.kind === "image") return <ImageIcon {...p} />;
   if (item.kind === "files") return <Files {...p} />;
+  const color = colorOf(item.preview_text);
+  if (color) return <span className="swatch" style={{ background: color }} aria-hidden="true" />;
   return <Type {...p} />;
 }
 
@@ -67,6 +69,7 @@ export function HistoryView({
   items,
   selected,
   marked,
+  leaving,
   phase,
   resultsReady,
   pasteBusy,
@@ -85,6 +88,7 @@ export function HistoryView({
   onFilter,
   onFavOnly,
   onSource,
+  onClearFilters,
   onLoadMore,
   onRowClick,
   onDragItem,
@@ -96,6 +100,8 @@ export function HistoryView({
   items: Item[];
   selected: number;
   marked: Set<string>;
+  /** Rows being deleted, folding away. */
+  leaving: Set<string>;
   phase: Phase;
   resultsReady: boolean;
   pasteBusy: boolean;
@@ -116,6 +122,7 @@ export function HistoryView({
   onFilter: (f: Filter) => void;
   onFavOnly: (on: boolean) => void;
   onSource: (s: string) => void;
+  onClearFilters: () => void;
   onLoadMore: () => void;
   onRowClick: (i: number, e: MouseEvent) => void;
   onDragItem: (it: Item, e: DragEvent) => void;
@@ -144,6 +151,12 @@ export function HistoryView({
     listRef.current?.querySelector<HTMLElement>('[data-cursor="true"]')?.scrollIntoView({ block: "nearest" });
   }, [selected]);
 
+  // Under a "Yesterday" heading, the time of day says more than the word again.
+  const when = (it: Item, headed: boolean) => {
+    const ago = relTime(it.updated_at, tr);
+    return headed && ago === tr("rel_yesterday") ? clockTime(it.updated_at, tr) : ago;
+  };
+
   const terms = searchTerms(query);
   // Search results are ranked, not dated, so only the plain list gets headings,
   // and only when there is more than one section to tell apart.
@@ -153,7 +166,8 @@ export function HistoryView({
   const markedItems = items.filter((it) => marked.has(it.id));
   const cursor = items[selected];
   // Why the list is empty decides what to tell the user to do next.
-  const emptyKey: Key = query.trim() ? "empty_search" : filter !== "all" || favOnly || source !== "all" ? "empty_filter" : "empty";
+  const filtered = filter !== "all" || favOnly || source !== "all";
+  const emptyKey: Key = query.trim() ? "empty_search" : filtered ? "empty_filter" : "empty";
 
   return (
     <div className="history">
@@ -196,6 +210,7 @@ export function HistoryView({
         <div className="filterBar" role="toolbar" aria-label={tr("nav_history")}>
           <SegmentedControl
             className="filterControl"
+            fullWidth
             label={tr("filter_label")}
             options={FILTERS.map((f) => ({ value: f, label: tr(FILTER_LABEL[f]) }))}
             value={filter}
@@ -241,7 +256,12 @@ export function HistoryView({
             )}
             {phase === "ready" && resultsReady && items.length === 0 && (
               <li className="empty" role="status">
-                {tr(emptyKey)}
+                <span>{tr(emptyKey)}</span>
+                {filtered && (
+                  <Button variant="secondary" size="sm" onClick={onClearFilters} data-testid="clear-filters">
+                    {tr("clear_filters")}
+                  </Button>
+                )}
               </li>
             )}
             {phase !== "error" && items.map((it, i) => {
@@ -261,6 +281,7 @@ export function HistoryView({
                   aria-selected={marked.size > 0 ? isMarked : i === selected}
                   data-cursor={i === selected}
                   data-marked={isMarked || undefined}
+                  data-leaving={leaving.has(it.id) || undefined}
                   draggable
                   onDragStart={(e) => onDragItem(it, e)}
                   onMouseDown={(e) => {
@@ -275,10 +296,11 @@ export function HistoryView({
                       layoutId="history-selection"
                       className="rowHighlight"
                       aria-hidden="true"
-                      transition={reduce ? { duration: 0 } : motionTokens.spring.morph}
+                      // Quick enough to keep up with a held arrow key.
+                      transition={reduce ? { duration: 0 } : { duration: motionTokens.duration.instant, ease: [...motionTokens.ease.enter] }}
                     />
                   )}
-                  <span className="idx">{i < 9 ? i + 1 : null}</span>
+                  <span className="idx">{isMarked ? <Check size={13} strokeWidth={2.25} aria-hidden="true" /> : i < 9 ? i + 1 : null}</span>
                   <span className="kind">
                     <KindIcon item={it} />
                   </span>
@@ -291,7 +313,7 @@ export function HistoryView({
                   )}
                   {it.label && <span className="rowLabel">{it.label}</span>}
                   {it.is_pinned && <Pin size={12} strokeWidth={1.75} className="pinDot" aria-label={tr("pin")} />}
-                  <span className="meta">{relTime(it.updated_at, tr)}</span>
+                  <span className="meta">{when(it, showSections && sections![i] === "rel_yesterday")}</span>
                 </li>
                 </Fragment>
               );

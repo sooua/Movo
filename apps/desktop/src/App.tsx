@@ -71,6 +71,8 @@ export function App() {
   const [os, setOs] = useState("windows");
   const [source, setSource] = useState("all");
   const [marked, setMarked] = useState<Set<string>>(new Set());
+  // Rows being deleted: they fold away while the list is fetched again.
+  const [leaving, setLeaving] = useState<Set<string>>(new Set());
   const [editText, setEditText] = useState<string | null>(null);
   const [labelItem, setLabelItem] = useState<Item | null>(null);
   const [confirmMany, setConfirmMany] = useState(false);
@@ -296,6 +298,9 @@ export function App() {
   }
 
   const markedItems = items.filter((it) => marked.has(it.id));
+  // With several rows selected, the keys do what the selection panel's buttons do.
+  const many = markedItems.length > 1;
+  const canMerge = many && mergedText(markedItems) !== "";
 
   function showNotice(next: Notice | null, ms = 2500) {
     setNotice(next);
@@ -383,18 +388,39 @@ export function App() {
   async function undoDelete(id: string) {
     try {
       if (!(await invoke<boolean>("restore_item", { id }))) return flash(tr("restore_failed"));
+      setRowLeaving(id, false);
       showNotice(null);
       setTick((n) => n + 1);
     } catch {
       flash(tr("restore_failed"));
     }
   }
+  function setRowLeaving(id: string, on: boolean) {
+    setLeaving((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
   async function del(id: string) {
+    if (leaving.has(id)) return;
+    // The cursor moves on at once, so a second Delete takes the next row.
+    const i = items.findIndex((v) => v.id === id);
+    if (i === selected) {
+      const free = (v: Item) => v.id !== id && !leaving.has(v.id);
+      const next = items.slice(i).find(free) ?? items.slice(0, i).reverse().find(free);
+      if (next) pick(items.indexOf(next));
+    }
+    setRowLeaving(id, true);
+    const folded = new Promise((r) => window.setTimeout(r, reduce ? 0 : motionTokens.duration.fast * 1000));
     try {
       await invoke("delete_item", { id });
       showNotice({ text: tr("deleted"), actionLabel: tr("undo"), onAction: () => void undoDelete(id) }, 6000);
+      await folded;
       setTick((n) => n + 1);
     } catch {
+      setRowLeaving(id, false);
       flash(tr("delete_failed"));
     }
   }
@@ -550,7 +576,8 @@ export function App() {
       if (inSearch && field && (field.selectionEnd ?? 0) > (field.selectionStart ?? 0)) return;
       e.preventDefault();
       const it = items[selected];
-      if (it) void copyOnly(it);
+      if (many) canMerge && multi.mergeCopy();
+      else if (it) void copyOnly(it);
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (!resultsReady) {
@@ -562,7 +589,8 @@ export function App() {
         return;
       }
       const it = items[selected];
-      if (it) void activate(it, e.shiftKey);
+      if (many) void multi.queue();
+      else if (it) void activate(it, e.shiftKey);
     } else if (e.key === "Escape") {
       e.preventDefault();
       disarmPaste();
@@ -587,7 +615,8 @@ export function App() {
       if (inSearch && (searchRef.current?.value ?? "").length > 0) return;
       e.preventDefault();
       const it = items[selected];
-      if (it) void del(it.id);
+      if (many) multi.del();
+      else if (it) void del(it.id);
     }
   }
 
@@ -603,7 +632,7 @@ export function App() {
     <div className="app" onKeyDown={onKeyDown}>
       <TitleBar
         tr={tr}
-        count={phase === "loading" && items.length === 0 ? null : items.length}
+        count={phase === "loading" && items.length === 0 ? null : `${items.length}${hasMore ? "+" : ""}`}
         paused={paused}
         deviceCount={deviceCount}
         theme={theme}
@@ -644,6 +673,7 @@ export function App() {
               items={items}
               selected={selected}
               marked={marked}
+              leaving={leaving}
               phase={phase}
               resultsReady={resultsReady}
               pasteBusy={pasteBusy}
@@ -678,6 +708,13 @@ export function App() {
               onSource={(s) => {
                 setSource(s);
                 setLimit(PAGE);
+              }}
+              onClearFilters={() => {
+                setFilter("all");
+                setFavOnly(false);
+                setSource("all");
+                setLimit(PAGE);
+                searchRef.current?.focus();
               }}
               onLoadMore={loadMore}
               onRowClick={rowClick}
@@ -714,22 +751,26 @@ export function App() {
 
       {view === "history" && (
         <footer className="hints">
-          <span className="hintExtra">
-            <Kbd keys={["up", "down"]} size="sm" platform={platform} /> {tr("hint_move")}
+          {items.length > 0 && (
+            <>
+              <span>
+                <Kbd keys="enter" size="sm" platform={platform} /> {tr(many ? "paste_queue" : "hint_paste")}
+              </span>
+              <span className="hintExtra">
+                <Kbd keys="mod" size="sm" platform={platform} />
+                <Kbd size="sm">1–9</Kbd> {tr("hint_quick")}
+              </span>
+            </>
+          )}
+          {/* Says what Escape does right now. */}
+          <span data-testid="hint-esc">
+            <Kbd keys="esc" size="sm" platform={platform} /> {tr(marked.size > 0 ? "clear_selection" : query ? "clear_search" : "hint_close")}
           </span>
-          <span>
-            <Kbd keys="enter" size="sm" platform={platform} /> {tr("hint_paste")}
-          </span>
-          <span className="hintExtra">
-            <Kbd keys={["shift", "enter"]} size="sm" platform={platform} /> {tr("hint_plain")}
-          </span>
-          <span className="hintExtra">
-            <Kbd keys="mod" size="sm" platform={platform} />
-            <Kbd size="sm">1–9</Kbd> {tr("hint_quick")}
-          </span>
-          <span>
-            <Kbd keys="esc" size="sm" platform={platform} /> {tr("hint_close")}
-          </span>
+          {!many && items[selected]?.has_html && (
+            <span className="hintExtra">
+              <Kbd keys={["shift", "enter"]} size="sm" platform={platform} /> {tr("hint_plain")}
+            </span>
+          )}
           <button
             type="button"
             className="hintsMore"
