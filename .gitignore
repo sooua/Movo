@@ -21,3 +21,4 @@ apps/desktop/src-tauri/icon-src.png
 
 # Local previews and scratch output
 .tmp/
+.env.op
