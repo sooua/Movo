@@ -32,6 +32,12 @@ export function looksLikeCode(text: string): boolean {
   return lines.filter((l) => CODE_LINE.test(l) || KEYWORD_LINE.test(l)).length / lines.length >= 0.5;
 }
 
+/** The CSS colour a text is, if it is one. */
+export function colorOf(text: string): string | undefined {
+  const t = text.trim();
+  return COLOR_RE.test(t) && CSS.supports("color", t) ? t : undefined;
+}
+
 export function analyze(item: Item): Smart {
   if (item.kind !== "text" && item.kind !== "url") return {};
   const text = (item.plain_text ?? item.preview_text).trim();
@@ -39,7 +45,7 @@ export function analyze(item: Item): Smart {
   const out: Smart = {};
   if (URL_RE.test(text)) out.url = text;
   else if (EMAIL_RE.test(text)) out.email = text;
-  if (COLOR_RE.test(text) && CSS.supports("color", text)) out.color = text;
+  out.color = colorOf(text);
   if (/^[[{]/.test(text)) {
     try {
       const v: unknown = JSON.parse(text);

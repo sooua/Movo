@@ -27,6 +27,11 @@ export function relTime(ms: number, tr: Tr, now = Date.now()): string {
   });
 }
 
+/** Time of day, for rows whose heading already gives the day. */
+export function clockTime(ms: number, tr: Tr): string {
+  return new Date(ms).toLocaleTimeString(tr("date_locale"), { hour: "2-digit", minute: "2-digit" });
+}
+
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   const units = ["KB", "MB", "GB"];

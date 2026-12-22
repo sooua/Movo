@@ -38,8 +38,8 @@ export function MultiPanel({
       transition={{ duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] }}
       data-testid="multi-panel"
     >
-      <div className="detailMeta">
-        <h2 className="multiTitle">{fill(tr("selected_n"), { n: items.length })}</h2>
+      <div className="detailHead">
+        <h2 className="multiTitle detailMeta">{fill(tr("selected_n"), { n: items.length })}</h2>
         <span className="spacer" />
         <Button variant="ghost" size="sm" onClick={onClear}>
           <X size={15} strokeWidth={1.75} aria-hidden="true" />

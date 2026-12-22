@@ -14,6 +14,10 @@
   --material: var(--neutral-3);
   --hover: color-mix(in oklab, var(--foreground) 5%, transparent);
 }
+/* Arc's muted grey is under 4.5:1 on the window material. */
+:root:not([data-theme="dark"]) {
+  --text-muted: oklch(51% 0 0);
+}
 :root[data-theme="dark"] {
   --material: oklch(16.5% 0 0);
 }
@@ -165,6 +169,7 @@ textarea,
   min-height: 0;
 }
 .historyDetail {
+  container-type: inline-size;
   display: flex;
   flex: 1;
   min-width: 0;
@@ -190,8 +195,11 @@ textarea,
   transform: translateY(-50%);
   pointer-events: none;
 }
+.sourceSelect button,
 .searchField .searchInput {
-  min-height: var(--control-height-lg);
+  min-height: 40px;
+}
+.searchField .searchInput {
   padding-left: 36px;
   border-color: var(--border);
   box-shadow: var(--shadow-resting);
@@ -221,13 +229,30 @@ textarea,
   gap: 1px;
   min-height: 0;
   margin: 0;
-  padding: 0 8px 8px;
-  overflow-y: auto;
+  /* The scrollbar takes the place of the right margin. */
+  padding: 0 0 8px 8px;
+  overflow-y: scroll;
   list-style: none;
-  scrollbar-width: none;
 }
-.list::-webkit-scrollbar {
-  display: none;
+.list,
+.detailBody {
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+.list::-webkit-scrollbar,
+.detailBody::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.list::-webkit-scrollbar-thumb,
+.detailBody::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 4px;
+  background: var(--border-strong) content-box;
+}
+.list::-webkit-scrollbar-thumb:hover,
+.detailBody::-webkit-scrollbar-thumb:hover {
+  background-color: var(--text-muted);
 }
 .list > .row {
   position: relative;
@@ -237,6 +262,8 @@ textarea,
   align-items: center;
   gap: 10px;
   min-height: 36px;
+  /* Room for the heading above when the keyboard scrolls to a row. */
+  scroll-margin-block: 34px 8px;
   padding: 0 10px;
   border-radius: 8px;
   color: var(--text-secondary);
@@ -342,9 +369,30 @@ textarea,
   justify-content: center;
   color: var(--text-muted);
 }
-.detailMeta {
+.detailHead {
   display: flex;
   flex: none;
+  align-items: flex-start;
+  gap: 8px;
+}
+.detailTools {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  margin-right: -8px;
+}
+.detailTools .iconBtn {
+  color: var(--text-secondary);
+}
+.detailTools .iconBtn:hover,
+.detailTools .iconBtn[aria-pressed="true"] {
+  color: var(--foreground);
+}
+.detailMeta {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
@@ -366,10 +414,9 @@ textarea,
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
-  scrollbar-width: none;
-}
-.detailBody::-webkit-scrollbar {
-  display: none;
+  scrollbar-gutter: stable;
+  margin-right: -14px;
+  padding-right: 6px;
 }
 .detailImage {
   display: block;
@@ -438,9 +485,8 @@ textarea,
 .hints {
   display: flex;
   flex: none;
-  justify-content: center;
   gap: 18px;
-  padding: 7px 8px 8px;
+  padding: 7px 18px 8px;
   color: var(--text-muted);
   font-size: var(--text-xs);
 }
@@ -553,10 +599,8 @@ textarea,
   display: grid;
   flex: 1;
   place-items: center;
-  margin: 0 8px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-panel);
-  background: var(--arc-gradient-soft);
+  /* Optically centred: the title bar above has no match below. */
+  padding-bottom: 44px;
 }
 .lockCard {
   display: grid;
@@ -746,6 +790,10 @@ textarea,
 .rowSelect {
   width: 200px;
 }
+/* Same outline as the text fields beside them */
+.page .rowSelect button {
+  border-color: var(--border-strong);
+}
 .rowSelect.narrow {
   width: 120px;
 }
@@ -891,13 +939,20 @@ textarea,
   }
 }
 @keyframes mvPop {
-  0% {
+  from {
     opacity: 0;
-    transform: scale(0.6);
+    transform: scale(0.9);
   }
-  70% {
-    opacity: 1;
-    transform: scale(1.06);
+}
+@keyframes mvFold {
+  from {
+    height: 36px;
+    min-height: 36px;
+  }
+  to {
+    height: 0;
+    min-height: 0;
+    opacity: 0;
   }
 }
 @keyframes mvBreathe {
@@ -931,7 +986,7 @@ textarea,
 }
 .sourceSelect {
   flex: none;
-  width: 132px;
+  width: 148px;
 }
 .sourceSelect label {
   position: absolute !important;
@@ -941,20 +996,22 @@ textarea,
   clip: rect(0 0 0 0);
 }
 
-/* Multi-select: a check bar on each selected row */
+/* A deleted row folds away */
+.list > .row[data-leaving] {
+  overflow: hidden;
+  pointer-events: none;
+  animation: mvFold var(--duration-fast) var(--ease-standard) forwards;
+}
+
+/* Multi-select: a check in place of the number */
 .list > .row[data-marked] {
   color: var(--foreground);
   background: color-mix(in oklab, var(--foreground) 6%, transparent);
 }
-.list > .row[data-marked]::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 9px;
-  bottom: 9px;
-  width: 3px;
-  border-radius: 2px;
-  background: var(--foreground);
+.idx > svg {
+  display: block;
+  margin: 0 auto;
+  color: var(--foreground);
 }
 .rowLabel {
   flex: none;
@@ -1004,7 +1061,7 @@ textarea,
   gap: 6px;
   padding-top: 12px;
 }
-.dangerIcon:hover {
+.detailTools .dangerIcon:hover {
   color: var(--danger);
 }
 
@@ -1017,14 +1074,25 @@ textarea,
 .multiList {
   flex: 1;
   min-height: 0;
-  margin: 8px 0 0;
-  padding-left: 22px;
+  margin: 0;
+  padding: 0;
   overflow-y: auto;
   color: var(--text-secondary);
+  counter-reset: item;
+  list-style: none;
+}
+/* Numbered by hand: a clipped line would clip its own marker. */
+.multiList li::before {
+  display: inline-block;
+  width: 26px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  content: counter(item);
+  counter-increment: item;
 }
 .multiList li {
   overflow: hidden;
-  padding: 3px 0;
+  padding: 5px 0;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1207,9 +1275,6 @@ textarea,
     border-left: 0;
     border-top-right-radius: 12px;
   }
-  .btnKbd {
-    display: none;
-  }
   .detailActions {
     gap: 4px;
   }
@@ -1249,6 +1314,13 @@ textarea,
   }
   .page .row:not(.stack) > .ctl {
     margin-left: auto;
+  }
+}
+
+/* The action bar stays on one line by dropping the shortcut first */
+@container (max-width: 560px) {
+  .btnKbd {
+    display: none;
   }
 }
 
@@ -1301,6 +1373,7 @@ mark {
   font-size: var(--text-xs);
 }
 .hintsMore {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;

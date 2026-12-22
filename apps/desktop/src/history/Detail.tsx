@@ -1,10 +1,8 @@
 import { useMemo, useState } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Braces, Copy, CornerDownLeft, ExternalLink, Eye, EyeOff, Files, FolderOpen, Lock, Mail, Pencil, Pin, Sparkles, Star, Tag, Trash2, Type } from "lucide-react";
 import Badge from "../components/arc/badge/badge";
 import { Button } from "../components/arc/button/button";
 import { Kbd } from "../components/arc/kbd/kbd";
-import { motionTokens } from "../components/arc/motion-tokens";
 import type { Key, Tr } from "../i18n";
 import { relTime } from "../lib/format";
 import { analyze, appName, maskSecret } from "../lib/smart";
@@ -63,34 +61,50 @@ function ItemDetail({ item, tr, actions, pasteBusy, platform, terms }: DetailPro
 
   return (
     <>
-      <div className="detailMeta">
-        <Badge size="sm">{tr(KIND_KEY[item.kind])}</Badge>
-        {item.has_html && <Badge size="sm" color="violet">{tr("rich_text")}</Badge>}
-        {item.label && (
-          <Badge size="sm" outline icon={<Tag size={11} aria-hidden="true" />}>
-            {item.label}
-          </Badge>
-        )}
-        {item.abbrev && (
-          <Badge size="sm" outline aria-label={`${tr("abbrev")} ${item.abbrev}`}>
-            {item.abbrev}
-          </Badge>
-        )}
-        {item.is_sensitive && (
-          <Badge size="sm" tone="warning" icon={<Lock size={11} aria-hidden="true" />}>
-            {tr("sensitive")}
-          </Badge>
-        )}
-        {smart.color && <span className="swatch" style={{ background: smart.color }} aria-hidden="true" />}
-        <span className="detailFacts">
-          {source && <span>{source}</span>}
-          {!item.has_image && (
-            <span>
-              {text.length} {tr("chars")}
-            </span>
+      <div className="detailHead">
+        <div className="detailMeta">
+          <Badge size="sm">{tr(KIND_KEY[item.kind])}</Badge>
+          {item.has_html && <Badge size="sm" color="violet">{tr("rich_text")}</Badge>}
+          {item.label && (
+            <Badge size="sm" outline icon={<Tag size={11} aria-hidden="true" />}>
+              {item.label}
+            </Badge>
           )}
-          <span>{relTime(item.updated_at, tr)}</span>
-        </span>
+          {item.abbrev && (
+            <Badge size="sm" outline aria-label={`${tr("abbrev")} ${item.abbrev}`}>
+              {item.abbrev}
+            </Badge>
+          )}
+          {item.is_sensitive && (
+            <Badge size="sm" tone="warning" icon={<Lock size={11} aria-hidden="true" />}>
+              {tr("sensitive")}
+            </Badge>
+          )}
+          {smart.color && <span className="swatch" style={{ background: smart.color }} aria-hidden="true" />}
+          <span className="detailFacts">
+            {source && <span>{source}</span>}
+            {!item.has_image && item.kind !== "files" && (
+              <span>
+                {text.length} {tr("chars")}
+              </span>
+            )}
+            <span>{relTime(item.updated_at, tr)}</span>
+          </span>
+        </div>
+        <div className="detailTools">
+          <IconButton label={tr(item.is_favorite ? "unfavorite" : "favorite")} aria-pressed={item.is_favorite} onClick={() => actions.star(item.id)}>
+            <Star {...icon} fill={item.is_favorite ? "currentColor" : "none"} />
+          </IconButton>
+          <IconButton label={tr(item.is_pinned ? "unpin" : "pin")} aria-pressed={item.is_pinned} onClick={() => actions.pin(item.id)}>
+            <Pin {...icon} fill={item.is_pinned ? "currentColor" : "none"} />
+          </IconButton>
+          <IconButton label={tr("group_title")} onClick={() => actions.group(item)} data-testid="set-group">
+            <Tag {...icon} />
+          </IconButton>
+          <IconButton label={tr("delete")} className="dangerIcon" onClick={() => actions.del(item.id)} data-testid="delete">
+            <Trash2 {...icon} />
+          </IconButton>
+        </div>
       </div>
 
       <div className="detailBody">
@@ -220,25 +234,12 @@ function ItemDetail({ item, tr, actions, pasteBusy, platform, terms }: DetailPro
             {tr("ai")}
           </Button>
         )}
-        <span className="spacer" />
-        <IconButton label={tr(item.is_favorite ? "unfavorite" : "favorite")} side="top" aria-pressed={item.is_favorite} onClick={() => actions.star(item.id)}>
-          <Star {...icon} fill={item.is_favorite ? "currentColor" : "none"} />
-        </IconButton>
-        <IconButton label={tr(item.is_pinned ? "unpin" : "pin")} side="top" aria-pressed={item.is_pinned} onClick={() => actions.pin(item.id)}>
-          <Pin {...icon} fill={item.is_pinned ? "currentColor" : "none"} />
-        </IconButton>
-        <IconButton label={tr("group_title")} side="top" onClick={() => actions.group(item)} data-testid="set-group">
-          <Tag {...icon} />
-        </IconButton>
-        <IconButton label={tr("delete")} side="top" className="dangerIcon" onClick={() => actions.del(item.id)} data-testid="delete">
-          <Trash2 {...icon} />
-        </IconButton>
       </div>
     </>
   );
 }
 
-/** The selected item in full, with its actions. A new selection crossfades in. */
+/** The selected item in full, with its actions. It swaps at once, so it keeps up with a held arrow key. */
 export function Detail({
   item,
   hint = true,
@@ -250,32 +251,10 @@ export function Detail({
   /** Changes each time the window is shown or hidden, which masks a revealed secret again. */
   summon: number;
 }) {
-  const { tr } = props;
-  const reduce = useReducedMotion();
+  if (!item) return <div className="detailEmpty">{hint && props.tr("empty_detail")}</div>;
   return (
-    <AnimatePresence mode="popLayout" initial={false}>
-      {item ? (
-        <motion.div
-          key={item.id}
-          className="detail"
-          initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6, filter: `blur(${motionTokens.blur.subtle}px)` }}
-          animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-          exit={{ opacity: 0, transition: { duration: motionTokens.duration.instant } }}
-          transition={{ duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] }}
-        >
-          <ItemDetail key={summon} item={item} {...props} />
-        </motion.div>
-      ) : (
-        <motion.div
-          key="empty"
-          className="detailEmpty"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0, transition: { duration: motionTokens.duration.instant } }}
-        >
-          {hint && tr("empty_detail")}
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <div className="detail" key={`${item.id}:${summon}`}>
+      <ItemDetail item={item} {...props} />
+    </div>
   );
 }

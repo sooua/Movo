@@ -93,6 +93,7 @@ export function HistorySection({
               onChange={(e) => onDraft({ maxItems: e.target.value })}
               onBlur={onLimitsBlur}
             />
+            <span className="unit">{tr("items")}</span>
           </div>
         </SettingRow>
         <SettingRow title={tr("keep_days")}>

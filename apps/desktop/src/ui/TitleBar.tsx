@@ -20,8 +20,8 @@ export function TitleBar({
   onClose,
 }: {
   tr: Tr;
-  /** Items shown; null while the first load is still running. */
-  count: number | null;
+  /** Items shown ("200+" when there are more); null while the first load is still running. */
+  count: string | null;
   paused: boolean;
   deviceCount: number;
   theme: Theme;
