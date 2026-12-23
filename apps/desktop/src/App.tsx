@@ -569,6 +569,9 @@ export function App() {
   function onKeyDown(e: KeyboardEvent) {
     // Dialogs and settings own their keys.
     if (view !== "history" || document.querySelector('[role="dialog"]')) return;
+    // So do open menus: they render outside this element, but React still
+    // passes their key events up to it.
+    if (!e.currentTarget.contains(e.target as Node)) return;
     const target = e.target;
     const inSearch = target === searchRef.current;
     // List shortcuts belong to the search box. Other fields and buttons keep

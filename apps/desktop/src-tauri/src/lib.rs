@@ -1174,13 +1174,21 @@ pub fn run() {
             // After an upgrade the search index is completed while the app runs.
             {
                 let store = store.clone();
-                std::thread::spawn(move || loop {
-                    match store.index_pending(50) {
-                        Ok(true) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                        Ok(false) => break,
-                        Err(e) => {
-                            eprintln!("[movo] search index: {e}");
-                            break;
+                std::thread::spawn(move || {
+                    let mut retry = 1;
+                    loop {
+                        match store.index_pending(50) {
+                            Ok(true) => {
+                                retry = 1;
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            Ok(false) => break,
+                            // A busy or full disk may recover.
+                            Err(e) => {
+                                eprintln!("[movo] search index: {e}");
+                                std::thread::sleep(std::time::Duration::from_secs(retry));
+                                retry = (retry * 2).min(300);
+                            }
                         }
                     }
                 });

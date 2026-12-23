@@ -1203,3 +1203,35 @@ test("the date filter narrows the list, combines with a search, and can be clear
   });
   await expect(rows).toHaveCount(4);
 });
+
+test("keys pressed in an open filter menu stay in the menu", async ({ page }) => {
+  await openHistory(page, [
+    item({ id: "k0", preview_text: "note one" }),
+    item({ id: "k1", preview_text: "note two", updated_at: Date.now() - 1000, source_app: "chrome.exe" }),
+  ]);
+  const hides = () => page.evaluate(() => window.__movoE2E.hides);
+  const cursor = page.getByTestId("search");
+  const before = await cursor.getAttribute("aria-activedescendant");
+  const menu = page.locator('[role="listbox"][data-state="open"]');
+  const date = page.getByRole("combobox", { name: "时间" });
+
+  await date.focus();
+  await page.keyboard.press("Enter");
+  await expect(menu.getByRole("option").first()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.getByRole("option", { name: "今天", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(menu).toHaveCount(0);
+  await expect(date).toContainText("今天");
+  await expect(cursor).toHaveAttribute("aria-activedescendant", before!);
+
+  for (const box of [date, page.getByTestId("source-filter").getByRole("combobox")]) {
+    await box.focus();
+    await page.keyboard.press("Enter");
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+  }
+  expect(await pastes(page)).toEqual([]);
+  expect(await hides()).toBe(0);
+});
