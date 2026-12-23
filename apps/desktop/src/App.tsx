@@ -80,6 +80,8 @@ export function App() {
   // Rows being deleted: they fold away while the list is fetched again.
   const [leaving, setLeaving] = useState<Set<string>>(new Set());
   const [editText, setEditText] = useState<string | null>(null);
+  // The rich-text item being edited, whose formatting can become Markdown.
+  const [editHtmlId, setEditHtmlId] = useState<string | null>(null);
   const [labelItem, setLabelItem] = useState<Item | null>(null);
   const [confirmMany, setConfirmMany] = useState(false);
   const [queueLeft, setQueueLeft] = useState(0);
@@ -516,7 +518,10 @@ export function App() {
   const actions: ItemActions = {
     paste: (it, plain) => void activate(it, plain),
     copy: (it) => void copyOnly(it),
-    edit: (it) => setEditText(it.plain_text ?? it.preview_text),
+    edit: (it) => {
+      setEditHtmlId(it.has_html ? it.id : null);
+      setEditText(it.plain_text ?? it.preview_text);
+    },
     group: (it) => setLabelItem(it),
     star: (id) => void mutate("toggle_favorite", { id }),
     pin: (id) => void mutate("toggle_pin", { id }),
@@ -831,6 +836,7 @@ export function App() {
           <EditDialog
             tr={tr}
             text={editText}
+            loadHtml={editHtmlId ? () => invoke<string | null>("item_html", { id: editHtmlId }) : undefined}
             onClose={() => setEditText(null)}
             onPaste={(text) => void pasteText(text)}
             onCopy={copyText}
@@ -843,7 +849,16 @@ export function App() {
             onClose={() => setLabelItem(null)}
             onSave={({ label, abbrev }) => (labelItem ? saveMeta(labelItem, label, abbrev) : Promise.resolve())}
           />
-          <AiDialog tr={tr} lang={lang} item={aiItem} onClose={() => setAiItem(null)} onResult={setEditText} />
+          <AiDialog
+            tr={tr}
+            lang={lang}
+            item={aiItem}
+            onClose={() => setAiItem(null)}
+            onResult={(text) => {
+              setEditHtmlId(null);
+              setEditText(text);
+            }}
+          />
           <ConfirmDialog
             open={confirmMany}
             onOpenChange={setConfirmMany}
