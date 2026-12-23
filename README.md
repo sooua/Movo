@@ -11,7 +11,8 @@ device.
 
 - History of text, rich text, links, images and files, without duplicates.
 - Search inside words, in the text of images (OCR), and by app, group or date.
-- Plain paste, edit before paste, paste several items in turn, drag out.
+- Plain paste, edit before paste (trim, join lines, change case,
+  turn rich text into Markdown), paste several items in turn, drag out.
 - Snippets with groups, variables and abbreviations that expand in any app.
 - Sensitive items are masked and can expire; an optional PIN locks the window.
 - Encrypted backups, and end-to-end encrypted sync between paired devices on the

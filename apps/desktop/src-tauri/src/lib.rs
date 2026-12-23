@@ -138,6 +138,12 @@ fn paste_text(text: String, app: tauri::AppHandle) -> Result<bool, String> {
     Ok(send_paste_keystroke())
 }
 
+/// An item's formatted version, which the edit dialog can turn into Markdown.
+#[tauri::command]
+fn item_html(id: String, store: State<Arc<Store>>) -> Result<Option<String>, String> {
+    store.html(&id).map_err(|e| e.to_string())
+}
+
 /// Current clipboard text, used to fill a snippet's {clipboard} variable.
 #[tauri::command]
 fn clipboard_text() -> Option<String> {
@@ -1419,6 +1425,7 @@ pub fn run() {
             copy_text,
             paste_text,
             clipboard_text,
+            item_html,
             toggle_favorite,
             toggle_pin,
             add_snippet,

@@ -539,6 +539,11 @@ textarea,
   display: grid;
   gap: 14px;
 }
+.transforms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .dialogActions {
   display: flex;
   justify-content: flex-end;

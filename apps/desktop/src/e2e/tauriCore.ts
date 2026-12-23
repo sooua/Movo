@@ -24,6 +24,8 @@ export interface Item {
   label?: string;
   abbrev?: string;
   deleted?: boolean;
+  /** Formatted version of a rich-text item. */
+  html?: string;
 }
 
 interface Config {
@@ -356,6 +358,8 @@ function invokeNow(cmd: string, args: Record<string, unknown>): unknown {
     case "copy_text":
       e2e.texts.push(String(args.text ?? ""));
       return null;
+    case "item_html":
+      return db.items.find((it) => it.id === args.id)?.html ?? null;
     case "clipboard_text":
       return "";
     case "start_paste_queue":

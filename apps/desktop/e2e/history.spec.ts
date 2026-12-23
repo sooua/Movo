@@ -18,6 +18,7 @@ interface SeedItem {
   ocr_text: string | null;
   label: string;
   abbrev: string;
+  html?: string;
 }
 
 function item(partial: Partial<SeedItem> & Pick<SeedItem, "id" | "preview_text">): SeedItem {
@@ -1260,4 +1261,70 @@ test("keys pressed in an open filter menu stay in the menu", async ({ page }) =>
   }
   expect(await pastes(page)).toEqual([]);
   expect(await hides()).toBe(0);
+});
+
+test("the edit dialog changes text, undoes step by step, and pastes the result", async ({ page }) => {
+  await openHistory(page, [item({ id: "wrapped", preview_text: "  hello wide \nworld  " })]);
+  await page.getByTestId("edit").click();
+  const text = page.getByTestId("edit-text");
+  const tools = page.getByRole("group", { name: "转换文本" });
+  const undo = tools.getByRole("button", { name: "撤销" });
+  await expect(undo).toBeDisabled();
+  await expect(tools.getByRole("button", { name: "Markdown" })).toHaveCount(0);
+
+  await tools.getByRole("button", { name: "合并行" }).click();
+  await expect(text).toHaveValue("hello wide world");
+  await tools.getByRole("button", { name: "首字母大写" }).click();
+  await expect(text).toHaveValue("Hello Wide World");
+  // A change with no effect is not a step to undo.
+  await tools.getByRole("button", { name: "去空格" }).click();
+  await page.keyboard.press("Control+z");
+  await expect(text).toHaveValue("hello wide world");
+
+  // Typing after a change is undone first, then the change.
+  await tools.getByRole("button", { name: "大写", exact: true }).click();
+  await text.press("End");
+  await text.pressSequentially("!");
+  await expect(text).toHaveValue("HELLO WIDE WORLD!");
+  await text.press("Control+z");
+  await expect(text).toHaveValue("HELLO WIDE WORLD");
+  await text.press("Control+z");
+  await expect(text).toHaveValue("hello wide world");
+  await undo.click();
+  await expect(text).toHaveValue("  hello wide \nworld  ");
+  await expect(undo).toBeDisabled();
+  await expect(text).toBeFocused();
+
+  // Ctrl+Enter pastes from a button too, once.
+  await tools.getByRole("button", { name: "大写", exact: true }).click();
+  await page.keyboard.press("Control+Enter");
+  await expect(text).toHaveCount(0);
+  expect(await page.evaluate(() => window.__movoE2E.texts)).toEqual(["  HELLO WIDE \nWORLD  "]);
+  // The stored item is untouched, and the next opening starts clean.
+  await page.getByTestId("edit").click();
+  await expect(text).toHaveValue("  hello wide \nworld  ");
+  await expect(undo).toBeDisabled();
+});
+
+test("Markdown is offered for rich text only, and says so when there is nothing to convert", async ({ page }) => {
+  const now = Date.now();
+  await openHistory(page, [
+    item({ id: "rich", preview_text: "Title bold", has_html: true, html: "<h2>Title</h2><p>a <b>bold</b> word</p>", updated_at: now }),
+    item({ id: "blank", preview_text: "picture", has_html: true, html: "<img src='data:image/png;base64,AAAA'>", updated_at: now - 1000 }),
+  ]);
+  const text = page.getByTestId("edit-text");
+  const markdown = page.getByRole("button", { name: "Markdown" });
+  await page.getByTestId("edit").click();
+  await markdown.click();
+  await expect(text).toHaveValue("## Title\n\na **bold** word");
+  await page.keyboard.press("Control+z");
+  await expect(text).toHaveValue("Title bold");
+  await page.keyboard.press("Escape");
+  await expect(text).toHaveCount(0);
+
+  await page.getByRole("option", { name: /picture/ }).click();
+  await page.getByTestId("edit").click();
+  await markdown.click();
+  await expect(page.getByText("没能把这一项的格式转成 Markdown。").first()).toBeVisible();
+  await expect(text).toHaveValue("picture");
 });
