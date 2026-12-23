@@ -900,6 +900,32 @@ test("long histories load the next page at the end of the list; rows past 9 carr
   await expect(page.getByRole("option")).toHaveCount(230);
 });
 
+test("a next page that fails to load keeps the rows already shown and can be retried", async ({ page }) => {
+  const now = Date.now();
+  const many = Array.from({ length: 230 }, (_, i) =>
+    item({ id: `n${i}`, preview_text: `entry ${i}`, created_at: now - i * 1000, updated_at: now - i * 1000 }),
+  );
+  await page.addInitScript((db) => {
+    localStorage.setItem("movo-e2e-db", db);
+    localStorage.setItem("movo-lang", "zh");
+  }, JSON.stringify({ items: many, config: { hotkey: null, excluded_apps: [], max_items: null, retention_days: null } }));
+  await page.goto("/");
+  await expect(page.getByRole("option")).toHaveCount(200);
+  await page.evaluate(() => {
+    window.__movoE2E.failSearch = true;
+  });
+  await page.getByRole("option").nth(199).scrollIntoViewIfNeeded();
+  await expect(page.getByRole("alert")).toContainText("没能加载更多");
+  await expect(page.getByRole("option")).toHaveCount(200);
+
+  await page.evaluate(() => {
+    window.__movoE2E.failSearch = false;
+  });
+  await page.getByRole("button", { name: "重试" }).click();
+  await expect(page.getByRole("option")).toHaveCount(230);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
 test("times read as words in the UI language", async ({ page }) => {
   const now = Date.now();
   const yesterday = new Date(now);

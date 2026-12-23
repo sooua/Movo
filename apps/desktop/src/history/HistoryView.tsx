@@ -89,6 +89,7 @@ export function HistoryView({
   platform,
   searchRef,
   hasMore,
+  moreFailed,
   summon,
   onQuery,
   onClearSearch,
@@ -124,6 +125,8 @@ export function HistoryView({
   searchRef: RefObject<HTMLInputElement | null>;
   /** The list was cut at the fetch limit; scrolling to the end fetches more. */
   hasMore: boolean;
+  /** The next page failed to load; offer a retry after the last row. */
+  moreFailed: boolean;
   /** Changes each time the window is shown or hidden. */
   summon: number;
   onQuery: (q: string) => void;
@@ -343,6 +346,14 @@ export function HistoryView({
               );
             })}
             {hasMore && phase === "ready" && <li ref={moreRef} className="listMore" role="presentation" />}
+            {moreFailed && resultsReady && (
+              <li className="empty" role="alert">
+                <span>{tr("more_failed")}</span>
+                <Button variant="secondary" size="sm" onClick={onRetry}>
+                  {tr("retry")}
+                </Button>
+              </li>
+            )}
           </motion.ul>
         </LayoutGroup>
       </section>
