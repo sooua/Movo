@@ -6,12 +6,12 @@
 use std::{
     path::Path,
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Result};
 use movo_clipboard::ClipItem;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{functions::FunctionFlags, params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 /// Version tag on the sync envelope ([`SyncRow`]). Bump only on a
@@ -139,6 +139,7 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        add_has_text(&conn)?;
         let device_id = migrate(&conn)?;
         let device = device_u32(&device_id);
         // Seed the clock past the newest stamp on disk so it stays monotonic
@@ -210,8 +211,10 @@ impl Store {
             return fetch(&conn, &id);
         }
 
+        // One transaction, so an item is never stored without its search entry.
+        let tx = conn.unchecked_transaction()?;
         let id = uuid::Uuid::new_v4().to_string();
-        conn.execute(
+        tx.execute(
             "INSERT INTO clipboard_items \
              (id, content_hash, kind, preview_text, source_app, is_sensitive, secret_kind, created_at, updated_at, last_used_at, hlc) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?9)",
@@ -225,17 +228,18 @@ impl Store {
         // they paste back and search on full paths.
         let files_joined = item.files_joined();
         let plain: Option<&str> = files_joined.as_deref().or_else(|| item.plain_text());
-        conn.execute(
+        tx.execute(
             "INSERT INTO clipboard_content (item_id, plain_text, image_png, html) \
              VALUES (?1, ?2, ?3, ?4)",
             params![id, plain, image, item.html()],
         )?;
-        index_item(&conn, &id, &index_text(kind, &item.preview(), plain, None))?;
+        index_item(&tx, &id, &index_text(kind, &item.preview(), plain, None))?;
+        tx.commit()?;
         fetch(&conn, &id)
     }
 
     /// Search text payloads, OCR text, groups, abbreviations and source app
-    /// names. Falls back to [`list`] when `query` has nothing searchable.
+    /// names. A blank `query` is [`list`].
     /// Items matched only by the app they came from go last; otherwise the
     /// order is the same as [`list`].
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Record>> {
@@ -245,7 +249,12 @@ impl Store {
     /// [`search`](Self::search) within the items a filter lets through, so
     /// `limit` counts matching rows. Every word has to match, each one anywhere.
     pub fn search_filtered(&self, query: &str, filter: &ItemFilter, limit: u32) -> Result<Vec<Record>> {
-        let terms: Vec<Term> = query.split_whitespace().filter_map(Term::parse).take(MAX_TERMS).collect();
+        let mut terms: Vec<Term> = query.split_whitespace().map(Term::parse).take(MAX_TERMS).collect();
+        // The index has no short symbols. Beside other words they are left out,
+        // so `a => b` still finds its text; alone they are looked up in previews.
+        if terms.iter().any(Term::indexed) {
+            terms.retain(Term::indexed);
+        }
         if terms.is_empty() {
             return self.list_filtered(filter, limit);
         }
@@ -278,12 +287,16 @@ impl Store {
             if let Some(q) = &term.grams {
                 lookups.push(format!("SELECT rowid FROM search_grams WHERE search_grams MATCH {}", bind(q.clone())));
             }
-            let like = bind(term.like());
+            let text = bind(term.text.to_lowercase());
+            let found = if lookups.is_empty() {
+                format!("SELECT id AS item_id FROM clipboard_items WHERE has_text(preview_text, {text})")
+            } else {
+                format!("SELECT item_id FROM search_docs WHERE doc IN ({})", lookups.join(" UNION "))
+            };
             hits.push(format!(
-                "t{n} AS MATERIALIZED (SELECT item_id FROM search_docs WHERE doc IN ({}) \
+                "t{n} AS MATERIALIZED ({found} \
                  UNION SELECT id FROM clipboard_items WHERE (label != '' OR abbrev != '') \
-                 AND (label LIKE {like} ESCAPE '\\' OR abbrev LIKE {like} ESCAPE '\\'))",
-                lookups.join(" UNION ")
+                 AND (has_text(label, {text}) OR has_text(abbrev, {text})))"
             ));
             let from: Vec<String> = apps.iter().filter(|a| term.names_app(a)).map(|a| bind(a.clone())).collect();
             let from = from.join(", ");
@@ -323,24 +336,40 @@ impl Store {
         Ok(rows)
     }
 
-    /// Finish the search index after an upgrade, newest items first, a batch per
-    /// call so other work gets its turn in between. Returns whether there may be
-    /// more. Until it is done, the middle of a word is not found in every item.
+    /// Finish the search index after an upgrade: the middles of words and the
+    /// text in images. Newest items first, at most `batch` per call and no longer
+    /// than about [`INDEX_SLICE`], so other work gets its turn in between.
+    /// Returns whether there may be more; after an error, call it again.
     pub fn index_pending(&self, batch: u32) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        let started = Instant::now();
         let tx = conn.unchecked_transaction()?;
         let docs = tx
             .prepare("SELECT doc, item_id FROM search_docs WHERE grams = 0 ORDER BY doc DESC LIMIT ?1")?
             .query_map(params![batch], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        let mut done = 0;
         for (doc, id) in &docs {
-            if let Some(text) = item_text(&tx, id)? {
-                index_grams(&tx, *doc, &text)?;
+            match item_text(&tx, id) {
+                Ok(Some((text, has_ocr))) => {
+                    if has_ocr {
+                        tx.execute("DELETE FROM search_words WHERE rowid = ?1", params![doc])?;
+                        add_words(&tx, *doc, &text)?;
+                    }
+                    index_grams(&tx, *doc, &text)?;
+                }
+                Ok(None) => {}
+                // A damaged item must not keep the older ones from being indexed.
+                Err(e) => eprintln!("[movo] search index: skipped an unreadable item: {e}"),
             }
             tx.execute("UPDATE search_docs SET grams = 1 WHERE doc = ?1", params![doc])?;
+            done += 1;
+            if started.elapsed() > INDEX_SLICE {
+                break;
+            }
         }
         tx.commit()?;
-        Ok(docs.len() == batch as usize)
+        Ok(done < docs.len() || docs.len() == batch as usize)
     }
 
     /// One live item by id.
@@ -510,15 +539,18 @@ impl Store {
     pub fn set_ocr_text(&self, id: &str, text: &str) -> Result<()> {
         let hlc = self.stamp();
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE clipboard_content SET ocr_text = ?2 WHERE item_id = ?1",
             params![id, text],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE clipboard_items SET hlc = ?2 WHERE id = ?1",
             params![id, hlc],
         )?;
-        reindex(&conn, id)
+        reindex(&tx, id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Set an item's label (snippet group). Blank clears it.
@@ -762,11 +794,14 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        // All or nothing: a half-merged row would already carry the new stamp and be
+        // skipped the next time a peer sends it.
+        let tx = conn.unchecked_transaction()?;
         match local {
-            Some(local_hlc) if local_hlc >= row.hlc => Ok(false),
+            Some(local_hlc) if local_hlc >= row.hlc => return Ok(false),
             Some(_) => {
                 let updated = parse_wall(&row.hlc).unwrap_or(0) as i64;
-                conn.execute(
+                tx.execute(
                     "UPDATE clipboard_items \
                      SET is_favorite = ?2, is_pinned = ?6, is_deleted = ?3, updated_at = ?4, hlc = ?5, label = ?7, abbrev = ?8 \
                      WHERE id = ?1",
@@ -775,17 +810,16 @@ impl Store {
                 // OCR text is filled in after capture, so a later stamp may be
                 // the first to carry it.
                 if row.ocr_text.is_some() {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE clipboard_content SET ocr_text = ?2 WHERE item_id = ?1",
                         params![row.id, row.ocr_text],
                     )?;
-                    reindex(&conn, &row.id)?;
+                    reindex(&tx, &row.id)?;
                 }
-                Ok(true)
             }
             None => {
                 let created = row.created_at;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO clipboard_items \
                      (id, content_hash, kind, preview_text, source_app, is_favorite, \
                       is_sensitive, secret_kind, is_deleted, created_at, updated_at, hlc, is_pinned, label, abbrev) \
@@ -807,15 +841,16 @@ impl Store {
                         row.abbrev,
                     ],
                 )?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO clipboard_content (item_id, plain_text, image_png, html, ocr_text) \
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![row.id, row.plain_text, row.image_png, row.html, row.ocr_text],
                 )?;
-                reindex(&conn, &row.id)?;
-                Ok(true)
+                reindex(&tx, &row.id)?;
             }
         }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Read a `sync_meta` value by key. Generic persistence for phase-5 pairing
@@ -951,12 +986,13 @@ fn collect_ids(
 /// Hard-delete items by id (content cascades via FK; the search index has no FK
 /// so it is cleaned explicitly). Duplicate ids are harmless — a second delete no-ops.
 fn hard_delete(conn: &Connection, ids: &[String]) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
     let mut removed = 0;
     for id in ids {
-        let n = conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])?;
-        unindex_item(conn, id)?;
-        removed += n;
+        removed += tx.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])?;
+        unindex_item(&tx, id)?;
     }
+    tx.commit()?;
     Ok(removed)
 }
 
@@ -1138,9 +1174,13 @@ fn migrate(conn: &Connection) -> Result<String> {
 /// Bump when the indexed text shape changes so existing databases rebuild.
 const FTS_INDEX_VERSION: &str = "words-grams-v1";
 
-/// Reindex every row's words; [`Store::index_pending`] adds the grams, which
-/// take several times longer, without holding up the start. Also drops the index versions before this one used; an
-/// older app opening this database builds its own again.
+/// How long [`Store::index_pending`] may keep the database to itself.
+const INDEX_SLICE: Duration = Duration::from_millis(100);
+
+/// Reindex every row's words. [`Store::index_pending`] adds what would hold up
+/// the start: the grams, which take several times longer, and the OCR text, which
+/// sits behind the image in its row. Also drops the index earlier versions used;
+/// an older app opening this database builds its own again.
 fn rebuild_fts(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DROP TABLE IF EXISTS clipboard_fts;
@@ -1149,14 +1189,14 @@ fn rebuild_fts(conn: &Connection) -> Result<()> {
          INSERT INTO search_grams(search_grams) VALUES ('delete-all');",
     )?;
     let mut stmt = conn.prepare(
-        "SELECT i.id, i.kind, i.preview_text, c.plain_text, c.ocr_text \
+        "SELECT i.id, i.kind, i.preview_text, c.plain_text \
          FROM clipboard_items i JOIN clipboard_content c ON c.item_id = i.id",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let (id, kind, preview): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-        let (plain, ocr): (Option<String>, Option<String>) = (r.get(3)?, r.get(4)?);
-        index_words(conn, &id, &index_text(&kind, &preview, plain.as_deref(), ocr.as_deref()), false)?;
+        let plain: Option<String> = r.get(3)?;
+        index_words(conn, &id, &index_text(&kind, &preview, plain.as_deref(), None), false)?;
     }
     Ok(())
 }
@@ -1238,14 +1278,47 @@ fn index_words(conn: &Connection, id: &str, text: &str, grams: bool) -> Result<i
     conn.prepare_cached("INSERT INTO search_docs (item_id, grams) VALUES (?1, ?2)")?
         .execute(params![id, grams])?;
     let doc = conn.last_insert_rowid();
-    conn.prepare_cached("INSERT INTO search_words (rowid, body) VALUES (?1, ?2)")?
-        .execute(params![doc, segment_fts(text)])?;
+    add_words(conn, doc, text)?;
     Ok(doc)
+}
+
+fn add_words(conn: &Connection, doc: i64, text: &str) -> Result<()> {
+    conn.prepare_cached("INSERT INTO search_words (rowid, body) VALUES (?1, ?2)")?
+        .execute(params![doc, segment_fts(start_of(text, MAX_WORDS_TEXT))])?;
+    Ok(())
+}
+
+/// Bytes of one item that are searchable. The list waits while an item is
+/// indexed, which took seconds for a copied log of tens of megabytes.
+const MAX_WORDS_TEXT: usize = 4 << 20;
+/// The same for grams, slower to write: past this point only words and their
+/// starts match.
+const MAX_GRAMS_TEXT: usize = 1 << 20;
+
+/// The first `max` bytes of a text, less a character cut in half.
+fn start_of(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn index_grams(conn: &Connection, doc: i64, text: &str) -> Result<()> {
     conn.prepare_cached("INSERT INTO search_grams (rowid, body) VALUES (?1, ?2)")?
-        .execute(params![doc, text])?;
+        .execute(params![doc, start_of(text, MAX_GRAMS_TEXT)])?;
+    Ok(())
+}
+
+/// `has_text(field, word)` for queries: whether a field contains a lowercase
+/// word. SQLite's own LIKE ignores case for ASCII letters only.
+fn add_has_text(conn: &Connection) -> Result<()> {
+    conn.create_scalar_function(
+        "has_text",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<String>(0)?.to_lowercase().contains(ctx.get_raw(1).as_str()?)),
+    )?;
     Ok(())
 }
 
@@ -1297,30 +1370,6 @@ fn segment_fts(text: &str) -> String {
     out
 }
 
-/// Tokens of one user word: CJK characters (punctuation dropped) and alphanumeric
-/// runs, in order. Used to build an adjacent phrase rather than a bag of letters.
-fn phrase_tokens(token: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut latin = String::new();
-    let flush = |latin: &mut String, parts: &mut Vec<String>| {
-        if !latin.is_empty() {
-            parts.push(std::mem::take(latin));
-        }
-    };
-    for ch in token.chars() {
-        if is_cjk(ch) {
-            flush(&mut latin, &mut parts);
-            parts.push(ch.to_string());
-        } else if ch.is_alphanumeric() {
-            latin.push(ch);
-        } else {
-            flush(&mut latin, &mut parts);
-        }
-    }
-    flush(&mut latin, &mut parts);
-    parts
-}
-
 /// One word of a search and the index lookups that find it.
 struct Term {
     text: String,
@@ -1333,29 +1382,25 @@ struct Term {
 }
 
 impl Term {
-    /// `None` when nothing in the word is searchable. Quoting neutralises FTS5
-    /// operator syntax, so arbitrary input can't produce a query error.
-    fn parse(raw: &str) -> Option<Term> {
-        let text = raw.replace(['"', '*', '\0'], "");
-        let tokens = phrase_tokens(&text);
-        let words = (!tokens.is_empty()).then(|| format!("\"{}\"*", tokens.join(" ")));
+    /// Quoting neutralises FTS5 operator syntax, so arbitrary input can't produce
+    /// a query error.
+    fn parse(raw: &str) -> Term {
+        let raw = raw.replace('\0', "");
+        let bare = raw.replace(['"', '*'], "");
+        let text = if bare.is_empty() { raw } else { bare };
+        let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        // FTS5 splits the phrase the way it split the indexed text, so accents
+        // typed as separate marks and punctuation come out the same.
+        let words = text.chars().any(char::is_alphanumeric).then(|| quoted(&segment_fts(&text)) + "*");
         // A run of CJK characters is already found anywhere by the word index.
-        let all_cjk = text.chars().all(|c| is_cjk(c) || !c.is_alphanumeric()) && !tokens.is_empty();
-        let grams = (!all_cjk && text.chars().count() >= 3).then(|| format!("\"{text}\""));
-        (words.is_some() || grams.is_some()).then_some(Term { text, words, grams })
+        let all_cjk = words.is_some() && text.chars().all(|c| is_cjk(c) || !c.is_alphanumeric());
+        let grams = (!all_cjk && text.chars().count() >= 3).then(|| quoted(&text));
+        Term { text, words, grams }
     }
 
-    /// The word anywhere in a short field, as a LIKE pattern (escaped with `\`).
-    fn like(&self) -> String {
-        let mut out = String::from("%");
-        for c in self.text.chars() {
-            if matches!(c, '%' | '_' | '\\') {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-        out.push('%');
-        out
+    /// False for one or two symbols or an emoji, which the index can't look up.
+    fn indexed(&self) -> bool {
+        self.words.is_some() || self.grams.is_some()
     }
 
     /// Whether the word names this source app: from its start, or anywhere from
@@ -1392,14 +1437,14 @@ const RECORD_COLS: &str = "i.id, i.content_hash, i.kind, i.preview_text, c.plain
 /// Rebuild an item's search entry from its current text and OCR text.
 fn reindex(conn: &Connection, id: &str) -> Result<()> {
     unindex_item(conn, id)?;
-    if let Some(text) = item_text(conn, id)? {
+    if let Some((text, _)) = item_text(conn, id)? {
         index_item(conn, id, &text)?;
     }
     Ok(())
 }
 
-/// The text to index for a stored item.
-fn item_text(conn: &Connection, id: &str) -> Result<Option<String>> {
+/// The text to index for a stored item, and whether some of it is OCR text.
+fn item_text(conn: &Connection, id: &str) -> Result<Option<(String, bool)>> {
     let text = conn
         .query_row(
             "SELECT i.kind, i.preview_text, c.plain_text, c.ocr_text FROM clipboard_items i \
@@ -1408,7 +1453,7 @@ fn item_text(conn: &Connection, id: &str) -> Result<Option<String>> {
             |r| {
                 let (kind, preview): (String, String) = (r.get(0)?, r.get(1)?);
                 let (plain, ocr): (Option<String>, Option<String>) = (r.get(2)?, r.get(3)?);
-                Ok(index_text(&kind, &preview, plain.as_deref(), ocr.as_deref()))
+                Ok((index_text(&kind, &preview, plain.as_deref(), ocr.as_deref()), ocr.is_some()))
             },
         )
         .optional()?;
@@ -1839,10 +1884,11 @@ mod tests {
         let hits = s.search("预算", 10).unwrap();
         assert_eq!(hits.len(), 1, "rebuilt index matches");
         assert_eq!(hits[0].id, id);
-        assert_eq!(s.search("发票", 10).unwrap().len(), 1, "OCR text survives the rebuild");
-        // Middles of words arrive in batches; a restart picks up where it stopped.
+        // OCR text and middles of words arrive in batches; a restart picks up
+        // where it stopped.
         assert!(s.search("total", 10).unwrap().is_empty());
         assert!(s.index_pending(1).unwrap());
+        assert_eq!(s.search("发票", 10).unwrap().len(), 1, "OCR text survives the rebuild");
         assert_eq!(s.search("total", 10).unwrap().len(), 1);
         drop(s);
         let s = Store::open(&path).unwrap();
@@ -1897,6 +1943,97 @@ mod tests {
         assert_eq!(ids("vscode"), [from_bundle.clone()]);
         s.delete(&from_bundle).unwrap();
         assert!(ids("vscode").is_empty());
+    }
+
+    #[test]
+    fn symbols_alone_do_not_list_everything() {
+        let s = mem();
+        let add = |text: &str| s.insert(&ClipItem::from_text(text).unwrap(), None, false, "").unwrap().id;
+        let ids = |q: &str| s.search(q, 10).unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let arrow = add("items.map(x => x.id)");
+        let thumb = add("好的 👍");
+        let snippet = add("plain");
+        s.set_label(&snippet, "🔑").unwrap();
+        s.set_abbrev(&snippet, ";;").unwrap();
+        assert_eq!(ids("=>"), [arrow.clone()]);
+        assert_eq!(ids("👍"), [thumb]);
+        assert_eq!(ids("🔑"), [snippet.clone()]);
+        assert_eq!(ids(";;"), [snippet]);
+        for q in ["§", "\"", "**", "\"\"\"\"", "\u{301}"] {
+            assert!(ids(q).is_empty(), "{q}");
+        }
+        assert_eq!(ids("x => id"), [arrow], "beside words, symbols are left out");
+        assert_eq!(ids("  ").len(), 3);
+    }
+
+    #[test]
+    fn search_ignores_case_and_accent_encoding() {
+        let s = mem();
+        let add = |text: &str| s.insert(&ClipItem::from_text(text).unwrap(), None, false, "").unwrap().id;
+        let ids = |q: &str| s.search(q, 10).unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let grouped = add("one");
+        s.set_label(&grouped, "Работа").unwrap();
+        s.set_abbrev(&grouped, "Übers").unwrap();
+        assert_eq!(ids("работа"), [grouped.clone()]);
+        assert_eq!(ids("БОТ"), [grouped.clone()]);
+        assert_eq!(ids("übers"), [grouped]);
+        let composed = add("mon r\u{e9}sum\u{e9} 2026");
+        assert_eq!(ids("re\u{301}sume\u{301}"), [composed.clone()]);
+        assert_eq!(ids("r\u{e9}sum\u{e9}"), [composed]);
+        let decomposed = add("cafe\u{301} noir");
+        assert_eq!(ids("caf\u{e9}"), [decomposed]);
+    }
+
+    #[test]
+    fn a_failed_index_write_leaves_nothing_behind() {
+        let s = mem();
+        let img = s.insert(&ClipItem::from_png(vec![1, 2, 3], 1, 1), None, false, "").unwrap();
+        let row = SyncRow { id: "peer".into(), content_hash: "h".into(), ..s.changes_since(None).unwrap().pop().unwrap() };
+        let sql = |q: &str| s.conn.lock().unwrap().execute_batch(q).unwrap();
+        sql("ALTER TABLE search_grams RENAME TO away");
+        let text = ClipItem::from_text("hello").unwrap();
+        assert!(s.insert(&text, None, false, "").is_err());
+        assert!(s.merge(&row).is_err());
+        assert!(s.set_ocr_text(&img.id, "invoice").is_err());
+        assert!(s.clear(false).is_err());
+        sql("ALTER TABLE away RENAME TO search_grams");
+        let left = s.list(10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].ocr_text, None);
+        // Trying again works and is searchable.
+        s.insert(&text, None, false, "").unwrap();
+        assert_eq!(s.search("hello", 10).unwrap().len(), 1);
+        assert!(s.merge(&row).unwrap());
+    }
+
+    #[test]
+    fn pending_index_skips_an_unreadable_item() {
+        let s = mem();
+        let good = s.insert(&ClipItem::from_text("subtotal").unwrap(), None, false, "").unwrap();
+        let bad = s.insert(&ClipItem::from_text("broken").unwrap(), None, false, "").unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE clipboard_content SET plain_text = CAST(x'ff' AS TEXT) WHERE item_id = '{}';
+                 DELETE FROM search_grams; UPDATE search_docs SET grams = 0;",
+                bad.id
+            ))
+            .unwrap();
+        assert!(s.search("total", 10).unwrap().is_empty());
+        assert!(!s.index_pending(10).unwrap());
+        assert_eq!(s.search("total", 10).unwrap()[0].id, good.id);
+    }
+
+    #[test]
+    fn huge_text_is_found_by_word_past_the_gram_limit() {
+        let s = mem();
+        // Three-byte characters, so the limit falls inside one.
+        let text = format!("firstword {} lastword", "预".repeat(MAX_GRAMS_TEXT / 3 + 10));
+        s.insert(&ClipItem::from_text(&text).unwrap(), None, false, "").unwrap();
+        for (q, n) in [("firstword", 1), ("rstwo", 1), ("lastword", 1), ("astwo", 0)] {
+            assert_eq!(s.search(q, 10).unwrap().len(), n, "{q}");
+        }
     }
 
     #[test]
