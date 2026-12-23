@@ -99,6 +99,9 @@ export function App() {
   const viewKey = JSON.stringify([query, filter, favOnly, source, since]);
   const viewKeyRef = useRef(viewKey);
   const answeredKey = useRef(viewKey);
+  const answeredLimit = useRef(0);
+  // The next page could not be loaded; the rows already here stay.
+  const [moreFailed, setMoreFailed] = useState(false);
   const pasting = useRef(false);
   // Set when the overlay is dismissed or the query changes, so a search that
   // finishes afterwards cannot paste into the app that just took focus.
@@ -136,6 +139,8 @@ export function App() {
           setItems(rows);
           setResultKey(viewKey);
           setPhase("ready");
+          setMoreFailed(false);
+          answeredLimit.current = limit;
           if (answeredKey.current !== viewKey) {
             answeredKey.current = viewKey;
             // A new query or filter means "find this", not "keep the row I hovered".
@@ -144,6 +149,11 @@ export function App() {
           }
         } catch {
           if (!alive) return;
+          const isNextPage = answeredKey.current === viewKey && answeredLimit.current > 0 && limit > answeredLimit.current;
+          if (isNextPage) {
+            setMoreFailed(true);
+            return;
+          }
           setPhase("error");
           disarmPaste();
         }
@@ -708,6 +718,7 @@ export function App() {
               platform={platform}
               searchRef={searchRef}
               hasMore={hasMore}
+              moreFailed={moreFailed}
               summon={summon}
               onQuery={(q) => {
                 setArmPaste(false);
