@@ -3,10 +3,9 @@ name: Release
 # Build and publish a Movo release when a version tag is pushed, e.g.:
 #   git tag v0.1.0 && git push origin v0.1.0
 #
-# Windows + macOS. macOS is built here but is NOT yet device-verified or signed
-# — the .dmg/.app is unsigned, so Gatekeeper will require right-click → Open
-# until an Apple Developer ID cert + notarization are wired via the APPLE_*
-# secrets tauri-action documents. Linux is intentionally excluded: clipboard
+# Windows only. macOS is left out until a build has been verified on a device; to
+# bring it back, add { os: macos-latest, target: aarch64-apple-darwin } to the
+# matrix. Linux is intentionally excluded: clipboard
 # change-detection there is still a stub (see crates/clipboard platform.rs).
 
 on:
@@ -25,8 +24,6 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
